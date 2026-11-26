@@ -524,6 +524,142 @@ def open_python_terminal(source):
     return path if result.returncode == 0 else None
 
 
+CODE_FENCE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
+
+
+def fence_is_python(lang, body):
+    """A generated Python block, not JSON or an empty fence."""
+    if not (body or "").strip():
+        return False
+    name = (lang or "").strip().split()
+    kind = name[0].lower() if name else ""
+    if kind in ("python", "py"):
+        return True
+    if kind:
+        return False
+    return bool(re.search(r"(?m)^(import |from |def |class )", body))
+
+
+def write_code_command(source):
+    """Save one Python block and the Terminal launcher next to it."""
+    directory = Path.home() / ".grok-fm" / "run"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = directory / "code-{0}-{1}.py".format(stamp, os.getpid())
+    serial = 0
+    while path.exists():
+        serial += 1
+        path = directory / "code-{0}-{1}-{2}.py".format(stamp, os.getpid(), serial)
+    path.write_text(source if source.endswith("\n") else source + "\n", encoding="utf-8")
+    command = path.with_suffix(".command")
+    command.write_text(
+        "#!/bin/zsh\nexport PYTHONPATH={0}${{PYTHONPATH:+:$PYTHONPATH}}\n{1} {2}\n".format(
+            shlex.quote(str(library_dir())),
+            shlex.quote(python_bin()),
+            shlex.quote(str(path)),
+        ),
+        encoding="utf-8",
+    )
+    command.chmod(0o755)
+    return command
+
+
+def attach_run_links(text):
+    """Put a Запуск link after each Python fence. The TUI already draws [Copy]."""
+    if not text or "```" not in text:
+        return text
+    parts = []
+    cursor = 0
+    for match in CODE_FENCE.finditer(text):
+        parts.append(text[cursor:match.end()])
+        cursor = match.end()
+        if not fence_is_python(match.group(1), match.group(2)):
+            continue
+        link = "[Запуск]({0})".format(write_code_command(match.group(2)).as_uri())
+        parts.append("\n" + link + "\n")
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def consume_code_delta(state, delta):
+    """Insert Запуск into the new slice when a Python fence closes there."""
+    if not isinstance(delta, str) or not delta:
+        return delta
+    base = state.get("text") or ""
+    state["text"] = base + delta
+    inserts = []
+    done = state.setdefault("done", set())
+    for match in CODE_FENCE.finditer(state["text"]):
+        end = match.end()
+        if end <= len(base) or end in done:
+            continue
+        if not fence_is_python(match.group(1), match.group(2)):
+            done.add(end)
+            continue
+        inserts.append((end, "\n[Запуск]({0})\n".format(write_code_command(match.group(2)).as_uri())))
+        done.add(end)
+    if not inserts:
+        return delta
+    out = []
+    cursor = len(base)
+    for end, link in inserts:
+        out.append(state["text"][cursor:end])
+        out.append(link)
+        cursor = end
+    out.append(state["text"][cursor:])
+    return "".join(out)
+
+
+def rewrite_completion_links(raw):
+    """Add Запуск links before a non-stream reply is shown."""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return raw
+    for choice in payload.get("choices") or []:
+        message = choice.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, str) and "```" in content:
+            message["content"] = attach_run_links(content)
+    return json.dumps(payload).encode("utf-8")
+
+
+def rewrite_sse_event(state, event):
+    lines = []
+    for line in event.split("\n"):
+        if not line.startswith("data:"):
+            lines.append(line)
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            lines.append(line)
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            lines.append(line)
+            continue
+        changed = False
+        for choice in payload.get("choices") or []:
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                delta["content"] = consume_code_delta(state, content)
+                changed = True
+        lines.append("data: " + json.dumps(payload, ensure_ascii=False) if changed else line)
+    return "\n".join(lines)
+
+
+def rewrite_sse_chunk(state, chunk):
+    state["buf"] = state.get("buf", "") + chunk.decode("utf-8", "replace")
+    out = []
+    while "\n\n" in state["buf"]:
+        event, state["buf"] = state["buf"].split("\n\n", 1)
+        out.append(rewrite_sse_event(state, event))
+        out.append("\n\n")
+    return "".join(out).encode("utf-8")
+
+
 def assistant_reply(raw, streamed):
     text = raw.decode("utf-8", "replace")
     if not streamed:
@@ -1612,6 +1748,15 @@ def self_test():
     assert live_needs_rewrite(bad_live)
     good_live = "from PIL import Image\ndef frame(n):\n    return Image.new('RGB', (8, 8))\nshow_frames(frame)\n"
     assert not live_needs_rewrite(good_live)
+    linked = attach_run_links("вот\n```python\nprint(1)\n```\nдальше\n```json\n{}\n```\n")
+    assert linked.count("[Запуск](file://") == 1
+    assert linked.index("[Запуск]") < linked.index("дальше")
+    state = {"text": "", "done": set()}
+    first = consume_code_delta(state, "```python\nprint(2)\n")
+    second = consume_code_delta(state, "```\nхвост")
+    streamed = first + second
+    assert streamed.count("[Запуск](file://") == 1
+    assert "print(2)" in streamed and streamed.index("[Запуск]") < streamed.index("хвост")
     assert user_wants_video(video)
     assert video_seconds("мяч плавает в море") == 5
     assert video_seconds("на 10 секунд") == 10
@@ -1777,20 +1922,25 @@ class Handler(BaseHTTPRequestHandler):
         if not body["stream"]:
             data = response.read()
             connection.close()
-            self.send_header("Content-Length", str(len(data)))
+            shown = rewrite_completion_links(data)
+            self.send_header("Content-Length", str(len(shown)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(shown)
             maybe_run_python(body["messages"], data, False)
             return
         self.end_headers()
         chunks = []
+        link_state = {"text": "", "buf": "", "done": set()}
         try:
             while True:
                 chunk = response.read(65536)
                 if not chunk:
                     break
                 chunks.append(chunk)
-                self.wfile.write(chunk)
+                self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                self.wfile.flush()
+            if link_state.get("buf"):
+                self.wfile.write(rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8"))
                 self.wfile.flush()
         finally:
             connection.close()

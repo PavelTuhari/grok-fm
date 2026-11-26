@@ -14,7 +14,7 @@ The existing `grok` command and `~/.grok` are not modified.
 
 ## Passport
 
-Version `0.1.1`. The concept, in Russian, is a virtual robot built into this Mac. Picture pixels come from a Python scenario run by Pillow. A live scene that must not be saved is `frame(n)` plus `show_frames`: a window, no jpg. Video is a JSON motion script: each frame is a list of `[id, dx, dy]` vectors relative to the previous frame. `grok_fm.motion` steps those vectors and assembles an mp4. The format is `docs/motion.md`. Python libraries are not a `grok-fm` argument. The model writes `pip_list()`, `pip_install("name")`, or `pip_uninstall("name")`, and the shell passes that line to pip3 in `~/grok-fm/py`. Uninstall runs only when the name matches an installed distribution exactly. Development is tracked in `CHANGELOG.md`.
+Version `0.1.2`. The concept, in Russian, is a virtual robot built into this Mac. Picture pixels come from a Python scenario run by Pillow. A live scene that must not be saved is `frame(n)` plus `show_frames`: a window, no jpg. Video is a JSON motion script: each frame is a list of `[id, dx, dy]` vectors relative to the previous frame. `grok_fm.motion` steps those vectors and assembles an mp4. The format is `docs/motion.md`. Python libraries are not a `grok-fm` argument. The model writes `pip_list()`, `pip_install("name")`, or `pip_uninstall("name")`, and the shell passes that line to pip3 in `~/grok-fm/py`. Uninstall runs only when the name matches an installed distribution exactly. Development is tracked in `CHANGELOG.md`.
 
 The model reads one markdown file. The editable copy is `/Users/pt/grok/game/grok-fm-passport.md`. The active path is `~/.grok-fm/passport.path`. The proxy reads that file on every request.
 
