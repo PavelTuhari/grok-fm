@@ -237,6 +237,8 @@ def extract_python(text):
 
 DECIDE_MARK = "GROK_FM_DECIDE"
 MODEL_LOCK = threading.Lock()
+FOR_GUARD = threading.Lock()
+FOR_RECENT = {}
 CALL_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(.*\)\s*$")
 
 
@@ -1763,7 +1765,33 @@ def open_follow_terminal(log_path):
     return command
 
 
-def launch_for_loops(loops, ask, terminal=True, opener=None):
+def cycle_signature(user, reply):
+    loops = parse_for_loops(reply) or parse_for_loops(user)
+    if loops:
+        return format_loop(loops[0])
+    count = number_in_request(user)
+    task = strip_repeat_task(user)
+    if count and task:
+        return "n={0}|{1}".format(min(count, MAX_FOR_STEPS), task)
+    return (user or "").strip()[:300]
+
+
+def claim_for(signature):
+    """One window for one task. Grok sends the same turn several times."""
+    now = time.monotonic()
+    with FOR_GUARD:
+        if FOR_RECENT.get(signature, 0) > now:
+            return False
+        FOR_RECENT[signature] = now + 900
+        return True
+
+
+def release_for(signature, cooldown=20):
+    with FOR_GUARD:
+        FOR_RECENT[signature] = time.monotonic() + cooldown
+
+
+def launch_for_loops(loops, ask, terminal=True, opener=None, on_done=None):
     """Start the steps and return. The chat request must not wait for them."""
     directory = Path.home() / ".grok-fm" / "run"
     directory.mkdir(parents=True, exist_ok=True)
@@ -1787,6 +1815,8 @@ def launch_for_loops(loops, ask, terminal=True, opener=None):
         except Exception as exc:
             write("ошибка цикла: {0}\n\n".format(exc))
         write("GROK_FM_FOR_DONE\n")
+        if on_done:
+            on_done()
 
     if terminal:
         (opener or open_follow_terminal)(log)
@@ -1871,15 +1901,33 @@ def rewrite_cycle_completion(messages, raw):
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+def start_cycle(messages, reply, ask, opener=None):
+    """Start at most one terminal for this task, even if the chat is sent again."""
+    user = last_user_text(messages)
+    if not (parse_for_loops(reply) or FOR_TOPIC.search(user or "") or parse_for_loops(user or "")):
+        return None
+    signature = cycle_signature(user, reply)
+    if not claim_for(signature):
+        print("for skip duplicate", flush=True)
+        return "running"
+    try:
+        loops = parse_for_loops(reply) or parse_for_loops(user)
+        if not loops:
+            loops = model_plan_for(user)
+        if not loops:
+            release_for(signature, 0)
+            return None
+        return launch_for_loops(
+            loops, ask, opener=opener, on_done=lambda: release_for(signature, 20)
+        )
+    except Exception:
+        release_for(signature, 0)
+        raise
+
+
 def run_model_for(messages, reply):
     """Repeat a task only from the loop the model wrote."""
-    loops = parse_for_loops(reply)
-    user = last_user_text(messages)
-    if not loops and (FOR_TOPIC.search(user or "") or parse_for_loops(user)):
-        loops = model_plan_for(user)
-    if not loops:
-        return None
-    return launch_for_loops(loops, ask_for_task)
+    return start_cycle(messages, reply, ask_for_task)
 
 
 def run_model_pip(messages, reply):
@@ -2306,6 +2354,36 @@ def self_test():
     assert "GROK_FM_FOR_DONE" in finished
     assert started == ["0. скажи да", "1. скажи да"]
     assert "стих" in finished
+    saved_ask = ask_model
+
+    def zero_count(prompt, max_tokens, temperature=0, mark=True):
+        return "0"
+
+    globals()["ask_model"] = zero_count
+    duplicate_gate = threading.Event()
+    duplicate_opened = []
+
+    def duplicate_ask(task):
+        assert duplicate_gate.wait(2)
+        return "один"
+
+    try:
+        cycle_messages = [{
+            "role": "user",
+            "content": "напиши  10 разных стихотворений в режиме цикла",
+        }]
+        first_cycle = start_cycle(
+            cycle_messages, "6", duplicate_ask, opener=lambda path: duplicate_opened.append(path)
+        )
+        second_cycle = start_cycle(
+            cycle_messages, "7", duplicate_ask, opener=lambda path: duplicate_opened.append(path)
+        )
+        assert second_cycle == "running"
+        assert len(duplicate_opened) == 1
+        assert first_cycle == duplicate_opened[0]
+    finally:
+        duplicate_gate.set()
+        globals()["ask_model"] = saved_ask
     assert pip_calls('pip_list()\npip_install("six")\n') == [("list", ""), ("install", "six")]
     assert pip_calls('pip_uninstall("num")') == [("uninstall", "num")]
     assert pip_calls('pip_install("six; rm -rf /")') == []
