@@ -1,0 +1,1560 @@
+#!/usr/bin/env python3
+"""OpenAI chat-completions front for Apple's on-device system model.
+
+`fm serve` speaks `/v1/chat/completions`, but it rejects the tool payloads
+Grok Build sends: the JSON Schema does not decode, a forced `tool_choice`
+returns "unsupported generation guide", and the full tool list does not fit
+the system model's context window. The server also does not answer with
+OpenAI `tool_calls`. This proxy strips those fields, forces the model id
+`system`, and forwards the chat to a private `fm serve` on localhost.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+FM_BIN = os.environ.get("GROK_FM_BIN", "/usr/bin/fm")
+FM_HOST = "127.0.0.1"
+FM_PORT = int(os.environ.get("GROK_FM_UPSTREAM_PORT", "19761"))
+PROXY_HOST = "127.0.0.1"
+PROXY_PORT = int(os.environ.get("GROK_FM_PORT", "19760"))
+MAX_TOKENS_CAP = 1400
+PASSPORT_POINTER = Path.home() / ".grok-fm" / "passport.path"
+DEFAULT_PASSPORT = Path("/Users/pt/grok/game/grok-fm-passport.md")
+PASSPORT_MAX_CHARS = 6000
+FALLBACK_PASSPORT = (
+    "You are the on-device Apple system model running inside the grok-fm shell. "
+    "You are not Grok from xAI. Answer in text. You have no tools."
+)
+
+DROP_KEYS = (
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "response_format",
+    "reasoning",
+    "reasoning_effort",
+    "modalities",
+    "prediction",
+    "metadata",
+    "store",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "n",
+    "seed",
+    "user",
+    "service_tier",
+)
+
+
+def flatten_content(content):
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif text is not None:
+                    parts.append(flatten_content(text))
+            else:
+                parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if isinstance(content, dict):
+        text = content.get("text") or content.get("content")
+        if isinstance(text, str):
+            return text
+    return str(content)
+
+
+def passport_file():
+    """Active passport. A command may point this at any readable markdown file."""
+    env = os.environ.get("GROK_FM_PASSPORT")
+    if env:
+        return Path(env).expanduser()
+    try:
+        raw = PASSPORT_POINTER.read_text(encoding="utf-8").strip()
+    except OSError:
+        raw = ""
+    if raw:
+        return Path(raw).expanduser()
+    return DEFAULT_PASSPORT
+
+
+def load_passport():
+    path = passport_file()
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    if not text:
+        text = FALLBACK_PASSPORT
+    if len(text) > PASSPORT_MAX_CHARS:
+        text = text[:PASSPORT_MAX_CHARS].rstrip() + "\n\n[паспорт обрезан: файл длиннее окна модели]"
+    return text
+
+
+IDENTITY = "Я системная модель Apple для Siri на этом Mac и отвечаю в оболочке grok-fm."
+OLD_IDENTITY = "Я системная модель Apple внутри оболочки grok-fm. Внешнюю модель не загружали."
+IDENTITY_MISTAKES = (
+    "I am Grok, a foundation model released by xAI. I do not load or store external models.",
+    "I am Grok, a foundation model developed by Apple. I do not load or store external models.",
+    "I am Grok, a foundation model developed by Apple. I am not a user or a specific person.",
+    "I am Grok, a foundation model developed by Apple.",
+    "I am Grok, a foundation model released by xAI.",
+    "You are Grok released by xAI.",
+)
+
+
+POISON_MARKERS = (
+    "i cannot fulfill",
+    "available skills",
+    "if you have a different question",
+    "grok build cli",
+    "these tools are designed",
+    "do not support generating",
+    "do not include a function",
+    "skills are available",
+    "skills focus on",
+    "the following skills",
+    "я не могу создать",
+    "не могу создать игру",
+    "выходит за рамки",
+    "за рамками возможностей",
+    "за рамки моих возможностей",
+    "калач",
+    "уже занята",
+    "play_heaping",
+    "es-jvm",
+    "play_arcade",
+    "стрибок",
+    "example.com",
+    "не могу напрямую",
+)
+
+
+def is_poison(text):
+    """True when a turn is the shell catalog or a copied refusal. Those turns teach the model to refuse code."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in POISON_MARKERS)
+
+
+def salvage_question(text):
+    """If the shell glued the user question to a skill catalog, keep only the question."""
+    lowered = text.lower()
+    start = lowered.rfind("<user_query>")
+    end = lowered.rfind("</user_query>")
+    if start == -1 or end <= start:
+        return None
+    question = text[start : end + len("</user_query>")]
+    if is_poison(question):
+        return None
+    return question
+
+
+def quiet_shell(text):
+    """Replace old identity mistakes. Skill catalogs and refusals are dropped by the caller."""
+    for mistake in IDENTITY_MISTAKES:
+        text = text.replace(mistake, IDENTITY)
+    text = text.replace(OLD_IDENTITY, IDENTITY)
+    return text
+
+
+RUN_CALL = re.compile(r"\brun_python\s*\(\s*\)")
+PYTHON_FENCE = re.compile(r"```(?:python|py)?[^\n]*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+CODE_START = re.compile(r"^(?:import |from |def |class |@)")
+
+
+def reply_calls_run(reply):
+    """True only when the model itself wrote the run_python() call."""
+    return bool(RUN_CALL.search(reply or ""))
+
+
+def bare_calls(reply):
+    """Lines that are only name() calls. The small model uses these as 'run it'."""
+    names = []
+    lines = []
+    for line in (reply or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        lines.append(stripped)
+    if not lines:
+        return []
+    for line in lines:
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\(\s*\)", line)
+        if match is None:
+            return []
+        names.append(match.group(1))
+    return names
+
+
+def extract_python(text):
+    """Pull the model's own Python out of one message. Prose and the launch call stay out."""
+    if not text:
+        return None
+    fenced = [block.strip() for block in PYTHON_FENCE.findall(text) if block.strip()]
+    if fenced:
+        source = fenced[-1]
+    else:
+        lines = text.splitlines()
+        start = None
+        for index, line in enumerate(lines):
+            if CODE_START.match(line.strip()):
+                start = index
+                break
+        if start is None:
+            return None
+        source = "\n".join(lines[start:])
+    kept = [line for line in source.splitlines() if not RUN_CALL.fullmatch(line.strip())]
+    source = "\n".join(kept).strip()
+    if not source or not re.search(r"^(?:import |from |def |class )", source, re.MULTILINE):
+        return None
+    return source + "\n"
+
+
+DECIDE_MARK = "GROK_FM_DECIDE"
+CALL_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(.*\)\s*$")
+
+
+def last_user_text(messages):
+    last = ""
+    for message in messages or []:
+        if isinstance(message, dict) and message.get("role") == "user":
+            last = message.get("content") or ""
+    question = salvage_question(last)
+    if question:
+        match = re.search(r"<user_query>\s*(.*?)\s*</user_query>", question, re.IGNORECASE | re.DOTALL)
+        return match.group(1).strip() if match else question
+    return last
+
+
+def user_wants_run(messages):
+    """Run in a terminal when the person asks to start a program, even without the word terminal."""
+    lowered = last_user_text(messages).lower()
+    if "окн" in lowered or "терминал" in lowered or "terminal" in lowered:
+        return True
+    return "запуст" in lowered or "выполни" in lowered
+
+
+def prepare_program(source):
+    """Drop the model's fake launcher. If nothing calls the functions, start the last one."""
+    if not source:
+        return None
+    kept = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if RUN_CALL.fullmatch(stripped) or stripped.startswith("subprocess.run("):
+            continue
+        kept.append(line)
+    source = "\n".join(kept).rstrip()
+    if not source or not re.search(r"^(?:import |from |def |class )", source, re.MULTILINE):
+        return None
+    has_call = any(CALL_LINE.match(line.strip()) for line in source.splitlines())
+    defs = re.findall(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:", source, re.MULTILINE)
+    zero = [name for name, args in defs if not args.strip()]
+    if not has_call and zero:
+        source += (
+            "\n\n_value = {0}()\n"
+            "if hasattr(_value, '__next__'):\n"
+            "    for _item in _value:\n"
+            "        print(_item, flush=True)\n"
+            "elif _value is not None:\n"
+            "    print(_value, flush=True)\n"
+        ).format(zero[-1])
+    return source + "\n"
+
+
+def model_asks_to_run(messages, reply):
+    """The model asks to run by writing run_python(), or by naming calls from its own program."""
+    if reply_calls_run(reply):
+        return True
+    names = bare_calls(reply)
+    if not names or not user_wants_run(messages):
+        return False
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        source = extract_python(message.get("content") or "")
+        if not source:
+            continue
+        defined = set(re.findall(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", source, re.MULTILINE))
+        if set(names) & defined:
+            return True
+    return False
+
+
+def ask_model(prompt, max_tokens):
+    """One short completion from the on-device model. Not sent back through this proxy."""
+    payload = json.dumps(
+        {
+            "model": "system",
+            "messages": [{"role": "user", "content": DECIDE_MARK + "\n" + prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": False,
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "http://{0}:{1}/v1/chat/completions".format(FM_HOST, FM_PORT),
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=90) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    text = ""
+    for choice in body.get("choices") or []:
+        message = choice.get("message") or {}
+        if isinstance(message.get("content"), str):
+            text += message["content"]
+    return text.strip()
+
+
+def model_says_launch(user_text, reply):
+    """One extra pass of the same on-device model: does this task need a run."""
+    prompt = (
+        "Примеры:\n"
+        "кто ты ? → нет\n"
+        "напиши стихотворение → нет\n"
+        "напиши стихотворение ещё раз → нет\n"
+        "напиши алгоритм → да\n"
+        "напиши программу и проверь → да\n"
+        "запусти алгоритм → да\n"
+        "пусть программа работает → да\n"
+        "Просьба: {0}\n"
+        "Ответь одним словом, да или нет."
+    ).format((user_text or "")[:1200])
+    word = ask_model(prompt, 4).lower()
+    print("run_python decide={0!r}".format(word[:40]), flush=True)
+    return word.startswith("да") or word.startswith("yes")
+
+
+def strip_autorun(source):
+    marker = "\n_value = "
+    if marker in source and "for _item in _value" in source:
+        return source.split(marker, 1)[0].rstrip() + "\n"
+    return source
+
+
+def extract_test(text):
+    """A test may be a fenced program or only print/call lines."""
+    code = extract_python(text)
+    if code:
+        return strip_autorun(code)
+    lines = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        if stripped.startswith(("print(", "assert ", "result", "if ", "else:", "elif ")):
+            lines.append(stripped)
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n"
+
+
+def model_write_test(program, error=""):
+    """The model writes a finite test for the program it just produced."""
+    prompt = (
+        "Функции уже есть, заново их не определяй.\n"
+        "{0}\n"
+        "Напиши только блок ```python. Внутри три разных вызова этих функций.\n"
+        "Каждый результат печатай так: print(\"РЕЗУЛЬТАТ:\", вызов)\n"
+        "Последняя строка: print(\"ИТОГ:\", \"PASS\") или print(\"ИТОГ:\", \"FAIL\")\n"
+        "Без input и без while True.\n"
+        "{1}"
+    ).format(program[:2200], ("Прошлый запуск упал так:\n" + error[:600]) if error else "")
+    raw = ask_model(prompt, 500)
+    code = extract_test(raw)
+    if not code:
+        print("run_python test empty raw={0!r}".format(raw[:240]), flush=True)
+    return code
+
+
+def model_judge(program, output):
+    """The model reads the test output and says whether the run is acceptable."""
+    prompt = (
+        "Программа:\n{0}\n"
+        "Вывод теста:\n{1}\n"
+        "Проверь ошибки. Две строки и ничего больше:\n"
+        "ИТОГ: PASS\n"
+        "или\n"
+        "ИТОГ: FAIL\n"
+        "ПОЧЕМУ: короткая фраза"
+    ).format(program[:1800], (output or "")[:1800])
+    try:
+        text = ask_model(prompt, 80)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        text = "ИТОГ: FAIL\nПОЧЕМУ: модель не ответила"
+    print("run_python judge={0!r}".format(text[:120].replace("\n", " | ")), flush=True)
+    return text
+
+
+def run_bounded(source, timeout=8):
+    directory = Path.home() / ".grok-fm" / "run"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "check-{0}.py".format(os.getpid())
+    path.write_text(source, encoding="utf-8")
+    proc = subprocess.Popen(
+        [python_bin(), "-u", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=scenario_env(),
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return out or "", proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        return (out or "") + "\n(остановлено по времени)\n", None
+
+
+def test_report(program):
+    """Generate a test, run it, and let the model check the terminal result."""
+    clean = strip_autorun(program).rstrip() + "\n"
+    test = ""
+    try:
+        test = model_write_test(clean)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print("run_python test failed: {0}".format(exc), flush=True)
+    script = clean + "\n" + test if test else clean + "print('РЕЗУЛЬТАТ: тест не собран')\nprint('ИТОГ: FAIL')\n"
+    output, code = run_bounded(script)
+    broken = code not in (0, None) or "Traceback" in output or "ИТОГ:" not in output
+    if broken:
+        try:
+            retry = model_write_test(clean, output)
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            retry = ""
+        if retry and retry != test:
+            script = clean + "\n" + retry
+            output, code = run_bounded(script)
+    try:
+        verdict = model_judge(clean, output)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        verdict = "ИТОГ: FAIL\nПОЧЕМУ: {0}".format(exc)
+    shown = "=== Результат теста ===\n{0}\n=== Проверка модели ===\n{1}\n".format(
+        (output or "").strip(), verdict.strip()
+    )
+    return "print(" + repr(shown) + ")\n"
+
+
+def program_to_run(messages, reply, force=False):
+    """Return the model's latest program, or None if this turn should not run."""
+    if DECIDE_MARK in (reply or "") or DECIDE_MARK in last_user_text(messages):
+        return None
+    if reply and IDENTITY in reply and not extract_python(reply) and not reply_calls_run(reply):
+        return None
+    asked = force or user_wants_run(messages) or reply_calls_run(reply) or bool(bare_calls(reply))
+    if not asked and not model_asks_to_run(messages, reply):
+        return None
+    found = []
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        source = extract_python(message.get("content") or "")
+        if source:
+            found.append(source)
+    source = extract_python(reply)
+    if source:
+        found.append(source)
+    if not found:
+        return None
+    return prepare_program(found[-1])
+
+
+def open_python_terminal(source):
+    """Open a new Terminal window and run this source with the shell's python3."""
+    directory = Path.home() / ".grok-fm" / "run"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = directory / "run-{0}.py".format(stamp)
+    if path.exists():
+        path = directory / "run-{0}-{1}.py".format(stamp, os.getpid())
+    path.write_text(source, encoding="utf-8")
+    command = directory / "{0}.command".format(path.stem)
+    command.write_text(
+        "#!/bin/zsh\nexport PYTHONPATH={0}${{PYTHONPATH:+:$PYTHONPATH}}\n{1} {2}\n".format(
+            shlex.quote(str(library_dir())),
+            shlex.quote(python_bin()),
+            shlex.quote(str(path)),
+        ),
+        encoding="utf-8",
+    )
+    command.chmod(0o755)
+    try:
+        result = subprocess.run(
+            ["open", "-a", "Terminal", str(command)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("run_python file={0} open failed: {1}".format(path, exc), flush=True)
+        return None
+    print(
+        "run_python file={0} open={1} {2}".format(
+            path, result.returncode, (result.stderr or "").strip()
+        ),
+        flush=True,
+    )
+    return path if result.returncode == 0 else None
+
+
+def assistant_reply(raw, streamed):
+    text = raw.decode("utf-8", "replace")
+    if not streamed:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return ""
+        parts = []
+        for choice in payload.get("choices") or []:
+            message = choice.get("message") or {}
+            content = message.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+        return "".join(parts)
+    parts = []
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        for choice in payload.get("choices") or []:
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+    return "".join(parts)
+
+
+IMAGE_WORD = re.compile(
+    r"изоб|картин|нарис|рисун|фото|picture|\bimage\b|\bjpg\b|\bjpeg\b",
+    re.IGNORECASE,
+)
+SCENE_KEEP = re.compile(
+    r"пляж|beach|море|кошк|\bкот\b|cat|собак|\bп[её]с\b|dog",
+    re.IGNORECASE,
+)
+FORMAT_ONLY = re.compile(
+    r"^\s*(?:ещё\s+|еще\s+|теперь\s+)?(?:в\s+формате\s+)?(?:jpg|jpeg|png)\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_user_text(text):
+    question = salvage_question(text or "")
+    if question:
+        match = re.search(r"<user_query>\s*(.*?)\s*</user_query>", question, re.IGNORECASE | re.DOTALL)
+        return match.group(1).strip() if match else question.strip()
+    return text or ""
+
+
+def user_texts(messages):
+    found = []
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        text = clean_user_text(message.get("content") or "")
+        if text and DECIDE_MARK not in text:
+            found.append(text)
+    return found
+
+
+def user_wants_image(messages):
+    """A picture request, including a later 'make it a jpg' with no new scene."""
+    texts = user_texts(messages)
+    if not texts:
+        return False
+    if IMAGE_WORD.search(texts[-1]):
+        return True
+    if FORMAT_ONLY.match(texts[-1]) and any(IMAGE_WORD.search(item) for item in texts[-4:]):
+        return True
+    return False
+
+
+def scene_line(messages):
+    """The latest request, unchanged. An earlier paraphrase was dropping the count."""
+    texts = [text for text in user_texts(messages) if not FORMAT_ONLY.match(text)]
+    if not texts:
+        return "картинка"
+    return texts[-1].strip()[:2000]
+
+
+VIDEO_WORD = re.compile(
+    r"видео|ролик|\bкадр|анимац|\bmp4\b|\bmov\b",
+    re.IGNORECASE,
+)
+RENDER_LOCK = threading.Lock()
+RENDER_DONE = {}
+RENDER_WAIT = {}
+
+
+def user_wants_video(messages):
+    texts = user_texts(messages)
+    if not texts:
+        return False
+    return bool(VIDEO_WORD.search(texts[-1]))
+
+
+def video_seconds(text):
+    """Clip length stays inside 3...10 seconds."""
+    match = re.search(r"(\d+)\s*(?:сек|секунд|second|sec\b)", text or "", re.IGNORECASE)
+    if match:
+        value = int(match.group(1))
+    else:
+        value = 5
+        words = (
+            ("десять", 10), ("девять", 9), ("восемь", 8), ("семь", 7), ("шесть", 6),
+            ("пять", 5), ("четыре", 4), ("три", 3),
+        )
+        lowered = (text or "").lower()
+        if "сек" in lowered:
+            for word, number in words:
+                if word in lowered:
+                    value = number
+                    break
+    return max(3, min(10, value))
+
+
+def begin_render(kind, prompt):
+    """One file per request. Parallel shell calls wait for that file."""
+    key = kind + "\n" + prompt
+    with RENDER_LOCK:
+        hit = RENDER_DONE.get(key)
+        if hit and time.monotonic() - hit[0] < 20 and Path(hit[1]).is_file():
+            print("{0} reuse {1}".format(kind, hit[1]), flush=True)
+            return key, None
+        wait = RENDER_WAIT.get(key)
+        if wait is None:
+            wait = threading.Event()
+            RENDER_WAIT[key] = wait
+            return key, wait
+    wait.wait(120)
+    with RENDER_LOCK:
+        hit = RENDER_DONE.get(key)
+    return key, None
+
+
+def finish_render(key, path, leader):
+    with RENDER_LOCK:
+        if path is not None:
+            RENDER_DONE[key] = (time.monotonic(), str(path))
+        event = RENDER_WAIT.pop(key, None) if leader is not None else None
+    if event is not None:
+        event.set()
+
+
+def tool_path(name):
+    sibling = Path(__file__).resolve().parent / name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return str(Path.home() / "grok-fm" / "bin" / name)
+
+
+def open_file(path):
+    try:
+        opened = subprocess.run(["open", str(path)], capture_output=True, text=True, timeout=15)
+        print("open {0} {1}".format(path, opened.returncode), flush=True)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("open failed {0}: {1}".format(path, exc), flush=True)
+
+
+def save_image(messages):
+    """Write a jpg on this Mac and open it. No URL is invented."""
+    prompt = scene_line(messages)
+    key, leader = begin_render("image", prompt)
+    if leader is None:
+        hit = RENDER_DONE.get(key)
+        return Path(hit[1]) if hit else None
+    directory = Path.home() / ".grok-fm" / "images"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = directory / "img-{0}.jpg".format(stamp)
+    if path.exists():
+        path = directory / "img-{0}-{1}.jpg".format(stamp, os.getpid())
+    print("fm-image prompt={0!r}".format(prompt[:180]), flush=True)
+    try:
+        result = subprocess.run(
+            [tool_path("fm-image"), str(path), prompt],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("fm-image failed: {0}".format(exc), flush=True)
+        finish_render(key, None, leader)
+        return None
+    print(
+        "fm-image file={0} code={1} err={2}".format(
+            path, result.returncode, (result.stderr or "").strip()[:180]
+        ),
+        flush=True,
+    )
+    if result.returncode != 0 or not path.is_file() or path.stat().st_size < 100:
+        finish_render(key, None, leader)
+        return None
+    finish_render(key, path, leader)
+    open_file(path)
+    return path
+
+
+def save_video(messages):
+    """Write an mp4 of 3...10 seconds and open it."""
+    prompt = scene_line(messages)
+    seconds = video_seconds(prompt)
+    key, leader = begin_render("video", "{0}\n{1}".format(seconds, prompt))
+    if leader is None:
+        hit = RENDER_DONE.get(key)
+        return (Path(hit[1]) if hit else None), seconds
+    directory = Path.home() / ".grok-fm" / "video"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = directory / "vid-{0}.mp4".format(stamp)
+    if path.exists():
+        path = directory / "vid-{0}-{1}.mp4".format(stamp, os.getpid())
+    print("fm-video seconds={0} prompt={1!r}".format(seconds, prompt[:180]), flush=True)
+    try:
+        result = subprocess.run(
+            [tool_path("fm-video"), str(path), str(seconds), prompt],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("fm-video failed: {0}".format(exc), flush=True)
+        finish_render(key, None, leader)
+        return None, seconds
+    print(
+        "fm-video file={0} code={1} err={2}".format(
+            path, result.returncode, (result.stderr or "").strip()[:240]
+        ),
+        flush=True,
+    )
+    if result.returncode != 0 or not path.is_file() or path.stat().st_size < 1000:
+        finish_render(key, None, leader)
+        return None, seconds
+    finish_render(key, path, leader)
+    open_file(path)
+    return path, seconds
+
+
+def completion_bytes(text, stream):
+    created = int(time.time())
+    if not stream:
+        payload = {
+            "id": "chatcmpl-fm-image",
+            "object": "chat.completion",
+            "created": created,
+            "model": "grok-fm",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    chunk = {
+        "id": "chatcmpl-fm-image",
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": "grok-fm",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": None,
+            }
+        ],
+    }
+    end = {
+        "id": "chatcmpl-fm-image",
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": "grok-fm",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    }
+    body = "data: {0}\n\ndata: {1}\n\ndata: [DONE]\n\n".format(
+        json.dumps(chunk, ensure_ascii=False),
+        json.dumps(end, ensure_ascii=False),
+    )
+    return body.encode("utf-8")
+
+
+def library_dir():
+    sibling = Path(__file__).resolve().parent
+    if (sibling / "grok_fm" / "__init__.py").is_file():
+        return sibling
+    return Path.home() / "grok-fm" / "lib"
+
+
+def python_bin():
+    """Interpreter with the libraries that run scenarios fm wrote."""
+    bundled = Path.home() / "grok-fm" / "py" / "bin" / "python3"
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
+    return "python3"
+
+
+def scenario_env():
+    env = os.environ.copy()
+    lib = str(library_dir())
+    env["PYTHONPATH"] = lib + os.pathsep + env.get("PYTHONPATH", "")
+    return env
+
+
+def strip_fence_lines(source):
+    lines = [line for line in (source or "").splitlines() if not line.strip().startswith("```")]
+    text = "\n".join(lines).strip()
+    return (text + "\n") if text else ""
+
+
+FRAME_RUNS = 0
+
+
+def code_before_fence(text):
+    """Program text that ends at a closing fence instead of sitting inside one."""
+    lines = []
+    started = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if started:
+                break
+            continue
+        if not started and CODE_START.match(stripped):
+            started = True
+        if started:
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def video_program(reply):
+    """The model's own frame program. No scene is added here."""
+    text = reply or ""
+    fenced = [block.strip() for block in PYTHON_FENCE.findall(text) if "assemble_video" in block]
+    if fenced:
+        source = fenced[-1]
+    else:
+        source = extract_python(text) or ""
+        if "assemble_video" not in source:
+            source = code_before_fence(text)
+    source = strip_fence_lines(source)
+    if not source or "assemble_video" not in source:
+        return None
+    if "grok_fm" not in source and "import assemble_video" not in source:
+        source = "from grok_fm import assemble_video\n" + source
+    return source
+
+
+def execute_frames(source, seconds):
+    """Run the model's program. Returns the mp4 path, or None and the error text."""
+    global FRAME_RUNS
+    FRAME_RUNS += 1
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-{0}".format(FRAME_RUNS)
+    work = Path.home() / ".grok-fm" / "frames" / stamp
+    work.mkdir(parents=True, exist_ok=True)
+    script = work / "frames.py"
+    script.write_text(source, encoding="utf-8")
+    env = scenario_env()
+    env["GROK_FM_VIDEO_SECONDS"] = str(seconds)
+    print("assemble run dir={0} seconds={1}".format(work, seconds), flush=True)
+    try:
+        result = subprocess.run(
+            [python_bin(), str(script)],
+            cwd=str(work),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("assemble failed: {0}".format(exc), flush=True)
+        return None, str(exc), work
+    err = (result.stderr or "").strip()
+    print("assemble code={0} err={1}".format(result.returncode, err[:300]), flush=True)
+    made = None
+    for line in (result.stdout or "").splitlines():
+        if line.startswith("ASSEMBLED "):
+            made = Path(line.split(" ", 1)[1].strip())
+    if made is None or not made.is_file():
+        print("assemble no video stdout={0!r}".format((result.stdout or "")[:240]), flush=True)
+        return None, (err or (result.stdout or "").strip())[:800], work
+    return made, "", work
+
+
+def model_rewrite_frames(source, error):
+    """Same model, one more program, only when its frames were not files."""
+    prompt = (
+        "Программа не собрала ролик, потому что не записала файлы кадров. "
+        "assemble_video только склеивает уже лежащие png, jpg или ppm и не рисует по описанию. "
+        "Pillow можно импортировать: from PIL import Image, ImageDraw. "
+        "Либо запиши текстовый ppm: строка P3, строка ширины и высоты, строка 255, затем числа пикселей. "
+        "Перепиши программу: сама создай папку, сама запиши в неё не меньше двух разных файлов кадров, "
+        "в конце вызови assemble_video с этой папкой. Чужой ролик не подставляй. "
+        "Верни только блок python.\n"
+        "Ошибка:\n{0}\n"
+        "Программа:\n{1}"
+    ).format((error or "")[:500], (source or "")[:3500])
+    try:
+        text = ask_model(prompt, 1200)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("assemble rewrite failed: {0}".format(exc), flush=True)
+        return ""
+    print("assemble rewrite chars={0}".format(len(text)), flush=True)
+    return text
+
+
+PICTURE_SUFFIXES = {".png", ".jpg", ".jpeg", ".ppm", ".bmp"}
+
+
+def written_pictures(work):
+    if work is None or not Path(work).is_dir():
+        return []
+    found = [
+        path
+        for path in Path(work).rglob("*")
+        if path.is_file() and path.suffix.lower() in PICTURE_SUFFIXES and path.name != "frames.py"
+    ]
+    return sorted(found)
+
+
+def scenario_program(reply):
+    """Python the model wrote. Nothing is added from a scene list."""
+    chosen = video_program(reply)
+    if chosen:
+        return chosen
+    source = extract_python(reply or "") or code_before_fence(reply or "")
+    source = strip_fence_lines(source)
+    if not source or not re.search(r"^(?:import |from |def |class )", source, re.MULTILINE):
+        return None
+    return source
+
+
+def model_rewrite_picture(source, error):
+    """One correction when the scenario did not write a picture file."""
+    prompt = (
+        "Сценарий не записал файл картинки. Pillow и numpy уже установлены отдельно. "
+        "Пиши `from PIL import Image, ImageDraw` и, если нужен numpy, `import numpy`. "
+        "Сохрани jpg или png. Ссылку не выдумывай. Верни только блок python.\n"
+        "Ошибка:\n{0}\n"
+        "Программа:\n{1}"
+    ).format((error or "")[:500], (source or "")[:3500])
+    try:
+        text = ask_model(prompt, 1200)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("scenario rewrite failed: {0}".format(exc), flush=True)
+        return ""
+    print("scenario rewrite chars={0}".format(len(text)), flush=True)
+    return text
+
+
+def run_model_picture(source):
+    """Run the picture scenario. Pillow does the drawing the model wrote."""
+    _made, err, work = execute_frames(source, 5)
+    pictures = written_pictures(work)
+    if not pictures:
+        rewritten = scenario_program(model_rewrite_picture(source, err))
+        if rewritten and rewritten.strip() != source.strip():
+            _made, err, work = execute_frames(rewritten, 5)
+            pictures = written_pictures(work)
+    if not pictures:
+        print("scenario no picture err={0}".format((err or "")[:240]), flush=True)
+        return None
+    open_file(pictures[-1])
+    return pictures[-1]
+
+
+def run_model_video(source, seconds):
+    """Run the model's program. assemble_video only joins the files it wrote."""
+    made, err, work = execute_frames(source, seconds)
+    if made is None and len(written_pictures(work)) >= 2:
+        glue = "from grok_fm import assemble_video\nassemble_video({0!r})\n".format(str(work))
+        made, err, _again = execute_frames(glue, seconds)
+    if made is None:
+        rewritten = video_program(model_rewrite_frames(source, err))
+        if rewritten and rewritten.strip() != source.strip():
+            made, _err, _again = execute_frames(rewritten, seconds)
+    if made is None:
+        return None
+    open_file(made)
+    return made
+
+
+MOTION_HINT = (
+    "Напиши один JSON версии 1 и ничего кроме блока ```json. "
+    "Поля: version, seconds от 3 до 10, size [ширина, высота], background [r,g,b], "
+    "objects: id, shape circle или rect, color [r,g,b], size, at [x,y]. "
+    "frames: массив кадров, в каждом move — массивы [id, dx, dy] относительно предыдущего кадра. "
+    "Движение мелкое. Предметы возьми из просьбы. Пример формы, не сцена: "
+    '{"version":1,"seconds":4,"size":[640,360],"background":[20,40,80],'
+    '"objects":[{"id":"a","shape":"circle","color":[0,160,40],"size":24,"at":[40,80]}],'
+    '"frames":[{"move":[["a",3,-1]]},{"move":[["a",2,1]]}]}'
+)
+
+
+def motion_json(reply):
+    """Pull the model's motion JSON. No scene is added here."""
+    chunks = []
+    for block in re.findall(r"```(?:json)?[^\n]*\n(.*?)```", reply or "", re.IGNORECASE | re.DOTALL):
+        chunks.append(block)
+    start = (reply or "").find("{")
+    end = (reply or "").rfind("}")
+    if start >= 0 and end > start:
+        chunks.append(reply[start : end + 1])
+    for chunk in chunks:
+        try:
+            data = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and "objects" in data and "frames" in data:
+            return data
+    return None
+
+
+def model_write_motion(user_text, error="", previous=""):
+    """The same on-device model writes or repairs the motion JSON."""
+    prompt = (
+        "{0}\nПросьба: {1}\n"
+    ).format(MOTION_HINT, (user_text or "")[:1200])
+    if error:
+        prompt += "Ошибка:\n{0}\nJSON:\n{1}\n".format(error[:500], (previous or "")[:2500])
+    try:
+        text = ask_model(prompt, 1200)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("motion rewrite failed: {0}".format(exc), flush=True)
+        return ""
+    print("motion rewrite chars={0}".format(len(text)), flush=True)
+    return text
+
+
+def run_motion_request(messages, reply):
+    """Execute the motion JSON with grok_fm.motion. The shell does not draw a scene."""
+    user = scene_line(messages)
+    seconds = video_seconds(user)
+    data = motion_json(reply)
+    if data is None:
+        data = motion_json(model_write_motion(user))
+    if data is None:
+        print("motion skipped reply={0!r}".format((reply or "")[:240]), flush=True)
+        return None
+    env = scenario_env()
+    work = Path.home() / ".grok-fm" / "frames" / "motion-src-{0}".format(time.strftime("%Y%m%d-%H%M%S"))
+    work.mkdir(parents=True, exist_ok=True)
+
+    def once(payload):
+        script = work / "scenario.json"
+        script.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        try:
+            result = subprocess.run(
+                [python_bin(), "-m", "grok_fm.motion", str(script), "--seconds", str(seconds)],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, str(exc)
+        made = None
+        for line in (result.stdout or "").splitlines():
+            if line.startswith("ASSEMBLED "):
+                made = Path(line.split(" ", 1)[1].strip())
+        err = (result.stderr or result.stdout or "").strip()
+        print("motion code={0} err={1}".format(result.returncode, err[:300]), flush=True)
+        if made is not None and made.is_file():
+            return made, ""
+        return None, err[:800]
+
+    made, err = once(data)
+    if made is None:
+        fixed = motion_json(model_write_motion(user, err, json.dumps(data, ensure_ascii=False)))
+        if fixed is not None:
+            made, err = once(fixed)
+    if made is None:
+        print("motion no video err={0}".format((err or "")[:240]), flush=True)
+        return None
+    open_file(made)
+    return made
+
+
+def maybe_run_python(messages, raw, streamed, launch=None):
+    reply = assistant_reply(raw, streamed)
+    if user_wants_video(messages):
+        return run_motion_request(messages, reply)
+    if user_wants_image(messages):
+        source = scenario_program(reply)
+        if source is None:
+            print("scenario skipped reply={0!r}".format((reply or "")[:240]), flush=True)
+            return None
+        return run_model_picture(source)
+    if DECIDE_MARK in reply or DECIDE_MARK in last_user_text(messages):
+        return None
+    force = False
+    has_program = bool(extract_python(reply)) or any(
+        extract_python((message.get("content") or ""))
+        for message in messages or []
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    )
+    if has_program:
+        try:
+            force = model_says_launch(last_user_text(messages), reply)
+        except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError) as exc:
+            print("run_python decide failed: {0}".format(exc), flush=True)
+    source = program_to_run(messages, reply, force=force)
+    if source is None:
+        if user_wants_run(messages) or force:
+            print("run_python skipped reply={0!r}".format((reply or "")[:240]), flush=True)
+        return None
+    if launch is None:
+        launch = open_python_terminal
+        source = test_report(source)
+    return launch(source)
+
+
+def rewrite_request(payload, passport=None):
+    """Return a body `fm serve` can decode, and how many tools were removed."""
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be a JSON object")
+    tools = payload.get("tools") or []
+    removed = len(tools) if isinstance(tools, list) else 0
+    if passport is None:
+        passport = load_passport()
+    messages = [{"role": "system", "content": passport}]
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "user"
+        if role == "system":
+            continue
+        if role not in ("user", "assistant"):
+            role = "user"
+        text = flatten_content(message.get("content"))
+        if message.get("tool_calls") and not text:
+            text = json.dumps(message.get("tool_calls"), ensure_ascii=False)
+        if is_poison(text):
+            kept = salvage_question(text)
+            if kept is None:
+                continue
+            text = kept
+        else:
+            text = quiet_shell(text)
+        if not text and role != "assistant":
+            continue
+        messages.append({"role": role, "content": text})
+    if len(messages) == 1:
+        messages.append({"role": "user", "content": "Hello"})
+    raw_max = payload.get("max_tokens", payload.get("max_completion_tokens", 256))
+    try:
+        max_tokens = int(raw_max)
+    except (TypeError, ValueError):
+        max_tokens = 256
+    max_tokens = max(1, min(max_tokens, MAX_TOKENS_CAP))
+    body = {
+        "model": "system",
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": bool(payload.get("stream")),
+    }
+    temperature = payload.get("temperature")
+    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
+        body["temperature"] = float(temperature)
+    if body["stream"] and isinstance(payload.get("stream_options"), dict):
+        include = payload["stream_options"].get("include_usage")
+        if isinstance(include, bool):
+            body["stream_options"] = {"include_usage": include}
+    return body, removed
+
+
+def passport_command(argv):
+    """Point grok-fm at a passport file. The path may be anywhere."""
+    if argv[:1] == ["--help"] or argv[:1] == ["-h"]:
+        print("grok-fm passport [FILE]")
+        print("  no FILE   print the passport the next request will load")
+        print("  FILE      load this markdown; relative paths use the current directory")
+        print("  --show    print the loaded passport")
+        return 0
+    if argv[:1] == ["--show"]:
+        path = passport_file()
+        try:
+            print(path.read_text(encoding="utf-8"), end="")
+        except OSError as exc:
+            print("cannot read {0}: {1}".format(path, exc), file=sys.stderr)
+            return 1
+        return 0
+    if not argv or argv == ["--which"]:
+        path = passport_file()
+        print(path)
+        if not path.is_file():
+            print("missing", file=sys.stderr)
+            return 1
+        return 0
+    path = Path(argv[0]).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = path.resolve()
+    if not path.is_file():
+        print("passport not found: {0}".format(path), file=sys.stderr)
+        return 1
+    PASSPORT_POINTER.parent.mkdir(parents=True, exist_ok=True)
+    PASSPORT_POINTER.write_text(str(path) + "\n", encoding="utf-8")
+    print("passport loaded")
+    print(path)
+    return 0
+
+
+def self_test():
+    body, removed = rewrite_request(
+        {
+            "model": "grok-4.6",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "tool", "content": [{"type": "text", "text": "result"}]},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+            ],
+            "tools": [{"type": "function", "function": {"name": "run_terminal_command"}}],
+            "tool_choice": {"type": "function", "function": {"name": "session_title"}},
+            "max_tokens": 9000,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+        passport="PASSPORT",
+    )
+    assert removed == 1, removed
+    assert body["model"] == "system", body["model"]
+    assert body["max_tokens"] == MAX_TOKENS_CAP, body["max_tokens"]
+    assert "tools" not in body and "tool_choice" not in body
+    assert body["messages"][0]["role"] == "system"
+    assert body["messages"][0]["content"] == "PASSPORT"
+    assert all(message["content"] != "Be brief." for message in body["messages"])
+    assert body["messages"][1]["role"] == "user"
+    assert body["messages"][1]["content"] == "result"
+    assert body["messages"][2]["role"] == "assistant"
+    assert "id" in body["messages"][2]["content"]
+    assert body["stream_options"] == {"include_usage": True}
+    assert is_poison("<system-reminder>\nThe following skills are available for use:\n- figma\n")
+    assert is_poison("I cannot fulfill this request. The available skills include Figma.")
+    assert is_poison("def play_arcade():\n    print('Стрибок!')")
+    fixed = quiet_shell("I am Grok, a foundation model released by xAI. I do not load or store external models.")
+    assert fixed == IDENTITY, fixed
+    assert "xAI" not in fixed
+    listing = "import random\n\ndef play_tennis():\n    print('tennis')\n\nplay_tennis()\n"
+    history = [
+        {"role": "system", "content": "passport mentions run_python() but is not code"},
+        {"role": "assistant", "content": listing},
+        {"role": "user", "content": "запусти игру в новом терминальном окне"},
+    ]
+    assert program_to_run(history, "Я системная модель Apple для Siri на этом Mac и отвечаю в оболочке grok-fm.") is None
+    assert program_to_run(history, "play_tennis()\nadd_timer()").startswith("import random")
+    bare = [dict(message) for message in history]
+    bare[-1] = {"role": "user", "content": "запусти игру"}
+    assert program_to_run(bare, "run_python()").startswith("import random")
+    assert "def play_tennis" in program_to_run(bare, "play_tennis()\nadd_timer()")
+    math = (
+        "```python\nimport random\n"
+        "def generate_math_task():\n    return '2+2'\n"
+        "def infinite_task_generator():\n    while True:\n        yield generate_math_task()\n"
+        "subprocess.run(['python', '-c', 'pass'])\n```"
+    )
+    plain = [{"role": "user", "content": "запусти этот алгоритм"}]
+    ready = program_to_run(plain, math)
+    assert "def infinite_task_generator" in ready, ready
+    assert "subprocess.run" not in ready
+    assert "for _item in _value" in ready
+    assert program_to_run(plain, math, force=True) == ready
+    asked = [dict(message) for message in history]
+    asked[-1] = {"role": "user", "content": "<user_query>\nзапусти этот алгоритм в терминале\n</user_query>"}
+    launched_calls = program_to_run(asked, "play_tennis()\nadd_timer()")
+    assert launched_calls.startswith("import random"), launched_calls
+    fenced = program_to_run(asked, "```python\nplay_tennis()\nadd_timer()\n```")
+    assert fenced.startswith("import random"), fenced
+    launched = program_to_run(history, "run_python()")
+    assert launched.startswith("import random"), launched
+    assert "def play_tennis" in launched
+    assert "run_python()" not in launched
+    inline = program_to_run(
+        [{"role": "user", "content": "запусти в новом терминальном окне"}],
+        "```python\nimport time\n\ndef add_timer():\n    pass\n```\nrun_python()",
+    )
+    assert inline.startswith("import time"), inline
+    assert "def add_timer" in inline
+    beach = [{"role": "user", "content": "сгенерируй изображение пляжа"}]
+    follow = beach + [
+        {"role": "assistant", "content": "![Пляж](https://example.com/beach-image.jpg)"},
+        {"role": "user", "content": "в формате jpg"},
+    ]
+    assert user_wants_image(beach)
+    assert user_wants_image(follow)
+    assert not user_wants_image([{"role": "user", "content": "кто ты ?"}])
+    assert not user_wants_image([{"role": "user", "content": "напиши алгоритм сложения"}])
+    assert not user_wants_image([{"role": "user", "content": "напиши подробно все что ты умеешь делать хорошо"}])
+    wrapped = [{"role": "user", "content": "<user_query>\nсгенерируй изображение пляжа\n</user_query>"}]
+    assert user_wants_image(wrapped)
+    assert user_wants_image(
+        [{"role": "user", "content": "сгененируй и открой изобажение кошки и собаки"}]
+    )
+    palms = [{"role": "user", "content": "сгенерируй картинку 10 пальм на пляже"}]
+    video = [{"role": "user", "content": "сгенерируй видео мяч плавает в море"}]
+    assert user_wants_image(palms)
+    assert not user_wants_video(palms)
+    assert user_wants_video(video)
+    assert video_seconds("мяч плавает в море") == 5
+    assert video_seconds("на 10 секунд") == 10
+    assert video_seconds("на 1 секунду") == 3
+    assert video_seconds("на 30 секунд") == 10
+    assert scene_line(palms) == "сгенерируй картинку 10 пальм на пляже"
+    sample = "from grok_fm import assemble_video\nassemble_video('frames')\n"
+    assert video_program("```python\n" + sample + "```") == sample
+    bare = video_program("```python\nassemble_video('frames')\n```")
+    assert bare.startswith("from grok_fm import assemble_video\n"), bare
+    mixed = "```python\nassemble_video('frames')\n```\n```bash\necho no\n```"
+    assert "assemble_video" in video_program(mixed)
+    assert "echo no" not in video_program(mixed)
+    dirty = "from grok_fm import assemble_video\nassemble_video('frames')\n```\n"
+    cleaned = video_program(dirty)
+    assert cleaned and "```" not in cleaned and "assemble_video('frames')" in cleaned
+    ahead = (
+        "from grok_fm import assemble_video\nassemble_video('frames')\n```\n"
+        "Результат:\n```\n[INFO] no\n```\n"
+    )
+    taken = video_program(ahead)
+    assert "assemble_video('frames')" in taken and "INFO" not in taken
+    assert is_poison("![Пляж](https://example.com/beach-image.jpg)")
+    print("fm_openai_proxy self-test passed")
+    return 0
+
+
+class Proxy(object):
+    def __init__(self):
+        self.fm = None
+
+    def start_fm(self):
+        log_dir = os.environ.get("GROK_FM_LOG_DIR")
+        stdout = subprocess.DEVNULL
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+            stdout = open(os.path.join(log_dir, "fm-serve.log"), "a")
+        self.fm = subprocess.Popen(
+            [FM_BIN, "serve", "--host", FM_HOST, "--port", str(FM_PORT)],
+            stdout=stdout,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        deadline = time.time() + 30
+        last_error = ""
+        url = "http://{0}:{1}/health".format(FM_HOST, FM_PORT)
+        while time.time() < deadline:
+            if self.fm.poll() is not None:
+                raise SystemExit("fm serve exited with status {0}".format(self.fm.returncode))
+            try:
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    if response.status == 200:
+                        print("fm serve ready on {0}".format(url), flush=True)
+                        return
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = str(exc)
+                time.sleep(0.3)
+        raise SystemExit("fm serve did not become ready: {0}".format(last_error))
+
+    def stop_fm(self):
+        proc = self.fm
+        self.fm = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+
+
+PROXY = Proxy()
+
+
+def forward(method, path, payload=None):
+    connection = HTTPConnection(FM_HOST, FM_PORT, timeout=300)
+    headers = {"Accept": "application/json"}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    return connection, response
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):
+        print("%s - %s" % (self.address_string(), fmt % args), flush=True)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path not in ("/health", "/v1/models"):
+            self._send_json(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
+            return
+        try:
+            connection, response = forward("GET", path)
+        except OSError as exc:
+            self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+            return
+        raw = response.read()
+        self.send_response(response.status)
+        self.send_header("Content-Type", response.getheader("Content-Type") or "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+        connection.close()
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/v1/chat/completions":
+            self._send_json(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            body, removed = rewrite_request(payload)
+        except (ValueError, UnicodeError) as exc:
+            self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+            return
+        print(
+            "chat model={0} tools_removed={1} messages={2} stream={3}".format(
+                payload.get("model"), removed, len(body["messages"]), body["stream"]
+            ),
+            flush=True,
+        )
+        try:
+            connection, response = forward("POST", path, body)
+        except OSError as exc:
+            self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+            return
+        if response.status >= 400:
+            err = response.read()
+            connection.close()
+            # A context miss on a long Grok prompt: one shorter retry.
+            if response.status == 500 and body["max_tokens"] > 32:
+                body["max_tokens"] = 32
+                try:
+                    connection, response = forward("POST", path, body)
+                except OSError as exc:
+                    self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+                    return
+                if response.status >= 400:
+                    err = response.read()
+                    connection.close()
+                    self._send_raw(response.status, err)
+                    return
+            else:
+                self._send_raw(response.status, err)
+                return
+        self.send_response(response.status)
+        content_type = response.getheader("Content-Type") or "application/json"
+        self.send_header("Content-Type", content_type)
+        if not body["stream"]:
+            data = response.read()
+            connection.close()
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            maybe_run_python(body["messages"], data, False)
+            return
+        self.end_headers()
+        chunks = []
+        try:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            connection.close()
+        maybe_run_python(body["messages"], b"".join(chunks), True)
+
+    def _send_json(self, status, payload):
+        self._send_raw(status, json.dumps(payload).encode("utf-8"), "application/json")
+
+    def _send_raw(self, status, raw, content_type="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def serve():
+    PROXY.start_fm()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    try:
+        server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), Handler)
+    except OSError as exc:
+        PROXY.stop_fm()
+        raise SystemExit("could not listen on {0}:{1}: {2}".format(PROXY_HOST, PROXY_PORT, exc))
+    print(
+        "grok-fm proxy on http://{0}:{1} -> fm {2}".format(PROXY_HOST, PROXY_PORT, FM_PORT),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        PROXY.stop_fm()
+
+
+def main(argv):
+    if "--self-test" in argv:
+        return self_test()
+    if "--passport" in argv:
+        index = argv.index("--passport")
+        return passport_command(argv[index + 1 :])
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    finally:
+        PROXY.stop_fm()
