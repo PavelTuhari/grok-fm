@@ -236,6 +236,7 @@ def extract_python(text):
 
 
 DECIDE_MARK = "GROK_FM_DECIDE"
+MODEL_LOCK = threading.Lock()
 CALL_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(.*\)\s*$")
 
 
@@ -323,8 +324,9 @@ def ask_model(prompt, max_tokens, temperature=0, mark=True):
         data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        body = json.loads(response.read().decode("utf-8"))
+    with MODEL_LOCK:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            body = json.loads(response.read().decode("utf-8"))
     text = ""
     for choice in body.get("choices") or []:
         message = choice.get("message") or {}
@@ -1563,7 +1565,8 @@ FOR_HEAD = re.compile(
     r"\1\s*(<=|>=|<|>)\s*(-?\d+)\s*;\s*\1\s*\+\+\s*\)\s*\{"
 )
 FOR_TOPIC = re.compile(
-    r"grok-fm-for|\d+\s*раз|повтор(?:и|яй|ять|ени)|несколько\s+раз|каждый\s+раз",
+    r"grok-fm-for|\d+\s*раз|повтор(?:и|яй|ять|ени)|несколько\s+раз|каждый\s+раз|"
+    r"режим\w*\s+цикл|\bв\s+цикле\b",
     re.IGNORECASE,
 )
 MAX_FOR_STEPS = 20
@@ -1633,6 +1636,14 @@ def parse_count(text):
     return None
 
 
+def number_in_request(user_text):
+    """The step count written in the request, when the model does not give one."""
+    match = re.search(r"\b(\d{1,3})\s*раз(?:а|н\w*)?\b", user_text or "", re.IGNORECASE)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
 def strip_repeat_task(user_text):
     """The task words. The step count stays in the loop, not in each step."""
     loops = parse_for_loops(user_text)
@@ -1644,6 +1655,15 @@ def strip_repeat_task(user_text):
     text = re.sub(r"(?i)\bнесколько\s+раз\b", " ", text)
     text = re.sub(r"(?i)\bкаждый\s+раз\b", " ", text)
     text = re.sub(r"(?i)\bотдельн\w*\s+задани\w*\s*:?", " ", text)
+    text = re.sub(r"(?i)\b\d+\s*разн\w*\b", " ", text)
+    text = re.sub(r"(?i)\bв\s+режиме\s+цикла\b", " ", text)
+    text = re.sub(r"(?i)\bрежим\w*\s+цикла\b", " ", text)
+    text = re.sub(r"(?i)\bв\s+цикле\b", " ", text)
+    text = re.sub(
+        r"(?i)\b(сгенерируй|напиши)\s+стихотворений\b",
+        r"\1 случайное стихотворение",
+        text,
+    )
     text = re.sub(r"\s+", " ", text).strip(" \t.:;-")
     return text
 
@@ -1666,6 +1686,10 @@ def model_plan_for(user_text):
     print("for count={0!r}".format(text[:40].replace("\n", " ")), flush=True)
     count = parse_count(text)
     if not count:
+        count = number_in_request(user_text)
+        if count:
+            print("for count from request {0}".format(count), flush=True)
+    if not count:
         return []
     task = strip_repeat_task(user_text)
     if not task:
@@ -1675,7 +1699,7 @@ def model_plan_for(user_text):
     return parse_for_loops(line)
 
 
-def execute_for_loops(loops, ask):
+def execute_for_loops(loops, ask, write=None):
     """Each step is its own model call. Earlier steps are not sent again."""
     blocks = []
     for spec in loops:
@@ -1692,9 +1716,84 @@ def execute_for_loops(loops, ask):
             blocks.append("grok-fm-for {0}={1}\n{2}".format(
                 spec["var"], value, (answer or "").strip() or "(пусто)"
             ))
+            if write:
+                write(blocks[-1] + "\n\n")
         if truncated:
             blocks.append("дальше не пошло: больше {0} шагов".format(MAX_FOR_STEPS))
+            if write:
+                write(blocks[-1] + "\n\n")
     return "\n\n".join(blocks) + "\n"
+
+
+FOLLOW_PY = """import pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+seen = 0
+while True:
+    data = path.read_text(encoding="utf-8") if path.exists() else ""
+    if len(data) > seen:
+        print(data[seen:].replace("GROK_FM_FOR_DONE\\n", "готово\\n"), end="", flush=True)
+        seen = len(data)
+    if "GROK_FM_FOR_DONE" in data:
+        break
+    time.sleep(0.3)
+"""
+
+
+def open_follow_terminal(log_path):
+    """A window that prints steps as they finish. It does not hold the chat."""
+    command = log_path.with_suffix(".command")
+    command.write_text(
+        "#!/bin/zsh\n{0} - {1} << 'PY'\n{2}PY\n".format(
+            shlex.quote(python_bin()),
+            shlex.quote(str(log_path)),
+            FOLLOW_PY,
+        ),
+        encoding="utf-8",
+    )
+    command.chmod(0o755)
+    try:
+        subprocess.run(
+            ["open", "-a", "Terminal", str(command)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("for window failed: {0}".format(exc), flush=True)
+    return command
+
+
+def launch_for_loops(loops, ask, terminal=True, opener=None):
+    """Start the steps and return. The chat request must not wait for them."""
+    directory = Path.home() / ".grok-fm" / "run"
+    directory.mkdir(parents=True, exist_ok=True)
+    log = directory / "for-{0}-{1}.log".format(time.strftime("%Y%m%d-%H%M%S"), os.getpid())
+    count = 0
+    for spec in loops:
+        count += len(for_values(spec)[0])
+    log.write_text(
+        "Цикл запущен. Шагов: {0}. Чат grok-fm можно продолжать.\n\n".format(count),
+        encoding="utf-8",
+    )
+
+    def write(piece):
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(piece)
+            handle.flush()
+
+    def work():
+        try:
+            execute_for_loops(loops, ask, write)
+        except Exception as exc:
+            write("ошибка цикла: {0}\n\n".format(exc))
+        write("GROK_FM_FOR_DONE\n")
+
+    if terminal:
+        (opener or open_follow_terminal)(log)
+        threading.Thread(target=work, name="for-loop", daemon=True).start()
+    else:
+        work()
+    return log
 
 
 def ask_for_task(task):
@@ -1712,8 +1811,7 @@ def run_model_for(messages, reply):
         loops = model_plan_for(user)
     if not loops:
         return None
-    shown = execute_for_loops(loops, ask_for_task)
-    return open_python_terminal("print(" + repr(shown) + ")\n")
+    return launch_for_loops(loops, ask_for_task)
 
 
 def run_model_pip(messages, reply):
@@ -2065,6 +2163,12 @@ def self_test():
     assert "стих 1" not in seen[1]
     poem = "10 раз сгенерируй случайное стихотворение"
     assert strip_repeat_task(poem) == "сгенерируй случайное стихотворение"
+    assert strip_repeat_task("сгенерируй 10 разных стихотворений в режиме цикла") == "сгенерируй случайное стихотворение"
+    assert strip_repeat_task("напиши  10 разных стихотворений в режиме цикла") == "напиши случайное стихотворение"
+    assert FOR_TOPIC.search("сгенерируй 10 разных стихотворений в режиме цикла")
+    assert FOR_TOPIC.search("напиши  10 разных стихотворений в режиме цикла")
+    assert FOR_TOPIC.search(poem)
+    assert not FOR_TOPIC.search("напиши стихотворение")
     assert strip_repeat_task("повтори 4 раза отдельным заданием: назови число") == "назови число"
     assert parse_count("10") == 10 and parse_count("0") == 0 and parse_count("нет") is None
     saved_ask = ask_model
@@ -2090,9 +2194,42 @@ def self_test():
             return "0"
 
         globals()["ask_model"] = zero_ask
-        assert model_plan_for("повтори 2 раза: скажи да") == []
+        paused = model_plan_for("повтори 2 раза: скажи да")
+        assert for_values(paused[0])[0] == [0, 1]
+        assert "скажи да" in paused[0]["body"]
+        cycled = model_plan_for("сгенерируй 10 разных стихотворений в режиме цикла")
+        assert for_values(cycled[0])[0] == list(range(10))
+        assert cycled[0]["body"] == "grok-fm-for(i). сгенерируй случайное стихотворение"
+        written = model_plan_for("напиши  10 разных стихотворений в режиме цикла")
+        assert written[0]["body"] == "grok-fm-for(i). напиши случайное стихотворение"
+        assert model_plan_for("напиши стихотворение") == []
     finally:
         globals()["ask_model"] = saved_ask
+    gate = threading.Event()
+    started = []
+
+    def blocked(task):
+        started.append(task)
+        assert gate.wait(2)
+        return "стих"
+
+    opened = []
+    early = launch_for_loops(
+        parse_for_loops("grok-fm-for(i=0;i<2;i++) { grok-fm-for(i). скажи да }"),
+        blocked,
+        opener=lambda path: opened.append(path),
+    )
+    assert opened == [early]
+    assert "Цикл запущен" in early.read_text(encoding="utf-8")
+    assert "GROK_FM_FOR_DONE" not in early.read_text(encoding="utf-8")
+    gate.set()
+    deadline = time.time() + 3
+    while time.time() < deadline and "GROK_FM_FOR_DONE" not in early.read_text(encoding="utf-8"):
+        time.sleep(0.05)
+    finished = early.read_text(encoding="utf-8")
+    assert "GROK_FM_FOR_DONE" in finished
+    assert started == ["0. скажи да", "1. скажи да"]
+    assert "стих" in finished
     assert pip_calls('pip_list()\npip_install("six")\n') == [("list", ""), ("install", "six")]
     assert pip_calls('pip_uninstall("num")') == [("uninstall", "num")]
     assert pip_calls('pip_install("six; rm -rf /")') == []
@@ -2299,59 +2436,63 @@ class Handler(BaseHTTPRequestHandler):
             ),
             flush=True,
         )
-        try:
-            connection, response = forward("POST", path, body)
-        except OSError as exc:
-            self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
-            return
-        if response.status >= 400:
-            err = response.read()
-            connection.close()
-            # A context miss on a long Grok prompt: one shorter retry.
-            if response.status == 500 and body["max_tokens"] > 32:
-                body["max_tokens"] = 32
-                try:
-                    connection, response = forward("POST", path, body)
-                except OSError as exc:
-                    self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
-                    return
-                if response.status >= 400:
-                    err = response.read()
-                    connection.close()
+        pending = None
+        with MODEL_LOCK:
+            try:
+                connection, response = forward("POST", path, body)
+            except OSError as exc:
+                self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if response.status >= 400:
+                err = response.read()
+                connection.close()
+                # A context miss on a long Grok prompt: one shorter retry.
+                if response.status == 500 and body["max_tokens"] > 32:
+                    body["max_tokens"] = 32
+                    try:
+                        connection, response = forward("POST", path, body)
+                    except OSError as exc:
+                        self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+                        return
+                    if response.status >= 400:
+                        err = response.read()
+                        connection.close()
+                        self._send_raw(response.status, err)
+                        return
+                else:
                     self._send_raw(response.status, err)
                     return
+            self.send_response(response.status)
+            content_type = response.getheader("Content-Type") or "application/json"
+            self.send_header("Content-Type", content_type)
+            if not body["stream"]:
+                data = response.read()
+                connection.close()
+                shown = rewrite_completion_links(data)
+                self.send_header("Content-Length", str(len(shown)))
+                self.end_headers()
+                self.wfile.write(shown)
+                pending = (body["messages"], data, False)
             else:
-                self._send_raw(response.status, err)
-                return
-        self.send_response(response.status)
-        content_type = response.getheader("Content-Type") or "application/json"
-        self.send_header("Content-Type", content_type)
-        if not body["stream"]:
-            data = response.read()
-            connection.close()
-            shown = rewrite_completion_links(data)
-            self.send_header("Content-Length", str(len(shown)))
-            self.end_headers()
-            self.wfile.write(shown)
-            maybe_run_python(body["messages"], data, False)
-            return
-        self.end_headers()
-        chunks = []
-        link_state = {"text": "", "buf": "", "done": set()}
-        try:
-            while True:
-                chunk = response.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                self.wfile.write(rewrite_sse_chunk(link_state, chunk))
-                self.wfile.flush()
-            if link_state.get("buf"):
-                self.wfile.write(rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8"))
-                self.wfile.flush()
-        finally:
-            connection.close()
-        maybe_run_python(body["messages"], b"".join(chunks), True)
+                self.end_headers()
+                chunks = []
+                link_state = {"text": "", "buf": "", "done": set()}
+                try:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                        self.wfile.flush()
+                    if link_state.get("buf"):
+                        self.wfile.write(rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8"))
+                        self.wfile.flush()
+                finally:
+                    connection.close()
+                pending = (body["messages"], b"".join(chunks), True)
+        if pending:
+            maybe_run_python(*pending)
 
     def _send_json(self, status, payload):
         self._send_raw(status, json.dumps(payload).encode("utf-8"), "application/json")
