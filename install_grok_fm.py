@@ -264,6 +264,24 @@ def install_library():
         log("pillow install failed; ppm frames still assemble")
 
 
+def install_window():
+    """Build the live viewer. It shows frames and does not write a picture file."""
+    source = PACKAGE_DIR / "fm_window.swift"
+    if not source.is_file():
+        return
+    dest = BIN_DIR / "fm-window"
+    made = run(
+        ["swiftc", "-parse-as-library", "-O", "-framework", "AppKit", "-o", str(dest), str(source)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if made.returncode != 0:
+        log("window was not built: {0}".format((made.stdout or "").strip()[:240]))
+        return
+    log("window: {0}".format(dest))
+
+
 def install_proxy():
     source = PACKAGE_DIR / "fm_openai_proxy.py"
     require(source.is_file(), "missing {0}".format(source))
@@ -533,6 +551,7 @@ def install(skip_smoke):
     binary, version_text = install_binary()
     install_proxy()
     install_library()
+    install_window()
     config_path = GROK_HOME / "config.toml"
     config_path.write_text(config_toml())
     log("wrote {0}".format(config_path))

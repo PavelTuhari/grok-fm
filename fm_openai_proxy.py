@@ -321,7 +321,7 @@ def ask_model(prompt, max_tokens):
         data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=90) as response:
+    with urllib.request.urlopen(request, timeout=180) as response:
         body = json.loads(response.read().decode("utf-8"))
     text = ""
     for choice in body.get("choices") or []:
@@ -421,6 +421,7 @@ def run_bounded(source, timeout=8):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        cwd=str(directory),
         env=scenario_env(),
     )
     try:
@@ -589,10 +590,29 @@ def user_texts(messages):
     return found
 
 
+REFUSE_FILE = re.compile(
+    r"никаких\s+картин|"
+    r"картин\w*(?:\s+\S+){0,4}\s+не\s+(?:нуж|надо|сохран)|"
+    r"не\s+(?:нуж\w*|надо|сохран\w*)(?:\s+\S+){0,3}\s+картин|"
+    r"просто\s+визуализац|"
+    r"без\s+(?:сохранен\w+\s+)?(?:файл|картин)",
+    re.IGNORECASE,
+)
+SAVE_LINE = re.compile(r"\.save\s*\(|(?:Image|img|image)\.show\s*\(")
+
+
+def user_wants_live(messages):
+    """A moving scene in a window. The person said not to save a picture."""
+    texts = user_texts(messages)
+    if not texts:
+        return False
+    return bool(REFUSE_FILE.search(texts[-1]))
+
+
 def user_wants_image(messages):
     """A picture request, including a later 'make it a jpg' with no new scene."""
     texts = user_texts(messages)
-    if not texts:
+    if not texts or user_wants_live(messages):
         return False
     if IMAGE_WORD.search(texts[-1]):
         return True
@@ -1108,8 +1128,242 @@ def run_motion_request(messages, reply):
     return made
 
 
+def live_needs_rewrite(source):
+    """A real window program defines frame(n) and calls show_frames(frame)."""
+    if not source or SAVE_LINE.search(source):
+        return True
+    if re.search(r"(?m)^\s*(?:import|from)\s+pygame\b", source):
+        return True
+    has_frame = re.search(r"(?m)^def\s+frame\s*\(\s*n\s*\)\s*:", source)
+    has_call = re.search(r"(?m)^show_frames\s*\(\s*frame\s*\)\s*$", source)
+    return not (has_frame and has_call)
+
+
+def strip_saved_picture(source):
+    """Drop a save or Preview call. The window is show_frames, not a file."""
+    kept = []
+    for line in (source or "").splitlines():
+        if line.strip().startswith("show_frames(") and line[:1] in (" ", "\t"):
+            continue
+        if "show_frames" in line or not SAVE_LINE.search(line):
+            kept.append(line)
+    text = "\n".join(kept).rstrip()
+    if text and not re.search(r"(?m)^show_frames\s*\(", text) and re.search(r"(?m)^def\s+frame\s*\(", text):
+        text += "\nshow_frames(frame)"
+    return text + "\n" if text else ""
+
+
+def model_write_live(user_text, source="", error=""):
+    """The same model rewrites a scene so it is a window, not a saved picture."""
+    prompt = (
+        "Живая сцена в окне. Файл не сохраняй.\n"
+        "Верни только блок ```python.\n"
+        "from PIL import Image, ImageDraw\n"
+        "from grok_fm import show_frames\n"
+        "def frame(n): двигает уже созданные фигуры и возвращает Image.\n"
+        "Координаты храни вне frame, между кадрами. На каждом кадре не создавай фигуры заново.\n"
+        "Последняя строка: show_frames(frame)\n"
+        "Не вызывай save и Image.show. Не пиши jpg и png. pygame не импортируй.\n"
+        "Фигуры и движение возьми из просьбы.\n"
+        "Просьба: {0}\n"
+    ).format((user_text or "")[:1200])
+    if source:
+        prompt += "Прежняя программа:\n{0}\n".format(source[:2500])
+    if error:
+        prompt += "Ошибка:\n{0}\n".format(error[:400])
+    try:
+        text = ask_model(prompt, 1200)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("live rewrite failed: {0}".format(exc), flush=True)
+        return ""
+    print("live rewrite chars={0}".format(len(text)), flush=True)
+    return text
+
+
+PIP_CALL = re.compile(
+    r"(?m)^\s*pip_(list|install|uninstall)\(\s*(?:\"([^\"\\]+)\"|'([^'\\]+)')?\s*\)\s*$"
+)
+PIP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+PIP_TOPIC = re.compile(
+    r"библиот|\bpip\b|инвентар|пакет|поставь|установи|удал\w*\s+[A-Za-z0-9]",
+    re.IGNORECASE,
+)
+
+
+def normalize_dist(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def matching_distribution(name, installed):
+    """The installed name, only when the whole name matches. A prefix does not."""
+    if not name or not PIP_NAME.fullmatch(name):
+        return None
+    want = normalize_dist(name)
+    hits = [item for item in installed if item and normalize_dist(item) == want]
+    if len(hits) != 1:
+        return None
+    return hits[0]
+
+
+def pip_calls(text):
+    """Internal commands the model wrote. User text is not a command."""
+    found = []
+    for action, quoted, squoted in PIP_CALL.findall(text or ""):
+        name = quoted or squoted
+        if action == "list":
+            if not name:
+                found.append(("list", ""))
+            continue
+        if name and PIP_NAME.fullmatch(name):
+            found.append((action, name))
+    return found
+
+
+def model_write_pip(user_text):
+    """The on-device model chooses the internal pip command, or refuses."""
+    prompt = (
+        "Примеры:\n"
+        "кто ты → нет\n"
+        "напиши алгоритм → нет\n"
+        "покажи библиотеки питона → pip_list()\n"
+        "поставь pygame → pip_install(\"pygame\")\n"
+        "удали pygame → pip_uninstall(\"pygame\")\n"
+        "Иначе одна строка команды или нет.\n"
+        "Просьба: {0}"
+    ).format((user_text or "")[:800])
+    try:
+        text = ask_model(prompt, 40)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("pip decide failed: {0}".format(exc), flush=True)
+        return ""
+    print("pip decide={0!r}".format(text[:80].replace("\n", " ")), flush=True)
+    return text
+
+
+def installed_distributions():
+    result = subprocess.run(
+        [python_bin(), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=scenario_env(),
+    )
+    try:
+        data = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [item.get("name") or "" for item in data if isinstance(item, dict)]
+
+
+def run_pip_action(action, name):
+    py = python_bin()
+    if action == "list":
+        command = [py, "-m", "pip", "list", "--disable-pip-version-check"]
+    elif action == "install":
+        command = [py, "-m", "pip", "install", "--disable-pip-version-check", name]
+    elif action == "uninstall":
+        installed = matching_distribution(name, installed_distributions())
+        if installed is None:
+            return "не удалено: «{0}» не совпадает ни с одной установленной библиотекой\n".format(name), 1
+        command = [py, "-m", "pip", "uninstall", "-y", "--disable-pip-version-check", installed]
+    else:
+        return "команда не принята\n", 1
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=scenario_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc) + "\n", 1
+    text = ((result.stdout or "") + (result.stderr or "")).strip()
+    print("pip {0} {1} code={2}".format(action, name, result.returncode), flush=True)
+    return (text or "(пусто)") + "\n", result.returncode
+
+
+def run_model_pip(messages, reply):
+    """Run pip only from the model's internal command. No grok-fm arguments."""
+    calls = pip_calls(reply)
+    if not calls and PIP_TOPIC.search(last_user_text(messages) or ""):
+        calls = pip_calls(model_write_pip(last_user_text(messages)))
+    if not calls:
+        return None
+    blocks = ["python: {0}".format(python_bin())]
+    for action, name in calls:
+        output, _code = run_pip_action(action, name)
+        title = "pip_{0}({1})".format(action, '"{0}"'.format(name) if name else "")
+        blocks.append(title + "\n" + output.strip())
+    shown = "\n\n".join(blocks) + "\n"
+    return open_python_terminal("print(" + repr(shown) + ")\n")
+
+
+def run_live_request(messages, reply):
+    """Open the model's scene in a window. Do not write or open a picture file."""
+    user = scene_line(messages)
+    source = scenario_program(reply) or ""
+    if live_needs_rewrite(source):
+        source = scenario_program(model_write_live(user, source)) or ""
+    source = strip_saved_picture(source)
+    if live_needs_rewrite(source):
+        source = strip_saved_picture(
+            scenario_program(model_write_live(
+                user, source, "нужны def frame(n) и последняя строка show_frames(frame), без pygame и без save"
+            )) or ""
+        )
+    if live_needs_rewrite(source):
+        print("live skipped reply={0!r}".format((reply or "")[:240]), flush=True)
+        return None
+    try:
+        compile(source, "live.py", "exec")
+    except SyntaxError as exc:
+        source = strip_saved_picture(scenario_program(model_write_live(user, source, str(exc))) or "")
+        try:
+            compile(source, "live.py", "exec")
+        except SyntaxError as again:
+            print("live syntax {0}".format(again), flush=True)
+            return None
+    if live_needs_rewrite(source):
+        print("live skipped after rewrite", flush=True)
+        return None
+    def probe_source(program):
+        body = re.sub(
+            r"(?m)^show_frames\s*\(\s*frame\s*\)\s*$",
+            "a=list(frame(0).getdata())\nb=list(frame(4).getdata())\n"
+            "print('MOVE' if a != b else 'STILL')\n",
+            program,
+        )
+        output, code = run_bounded(body, timeout=8)
+        ok = code in (0, None) and "Traceback" not in (output or "") and "MOVE" in (output or "")
+        return ok, output
+
+    moved, output = probe_source(source)
+    if not moved:
+        source = strip_saved_picture(
+            scenario_program(model_write_live(user, source, output or "кадры не двигаются")) or ""
+        )
+        if live_needs_rewrite(source):
+            print("live skipped after probe", flush=True)
+            return None
+        moved, output = probe_source(source)
+        if not moved:
+            print("live probe failed {0}".format((output or "")[:240]), flush=True)
+            return None
+    prepared = prepare_program(source)
+    if prepared is None:
+        return None
+    launch = open_python_terminal
+    return launch(prepared)
+
+
 def maybe_run_python(messages, raw, streamed, launch=None):
     reply = assistant_reply(raw, streamed)
+    pip_shown = run_model_pip(messages, reply)
+    if pip_shown:
+        return pip_shown
+    if user_wants_live(messages):
+        return run_live_request(messages, reply)
     if user_wants_video(messages):
         return run_motion_request(messages, reply)
     if user_wants_image(messages):
@@ -1328,6 +1582,36 @@ def self_test():
     video = [{"role": "user", "content": "сгенерируй видео мяч плавает в море"}]
     assert user_wants_image(palms)
     assert not user_wants_video(palms)
+    live = [{
+        "role": "user",
+        "content": (
+            "напиши алгоритм на питон который генерирует графическую сцену "
+            "с 3 квадратами и 4 шарами, никаких картинок сохранять не нужно, "
+            "просто визуализация сцены"
+        ),
+    }]
+    assert user_wants_live(live)
+    assert not user_wants_image(live)
+    assert not user_wants_video(live)
+    kept = strip_saved_picture(
+        "from PIL import Image\n"
+        "def frame(n):\n"
+        "    img = Image.new('RGB', (8, 8))\n"
+        "    img.save('scene.jpg')\n"
+        "    return img\n"
+    )
+    assert "save" not in kept and kept.strip().endswith("show_frames(frame)")
+    assert pip_calls('pip_list()\npip_install("six")\n') == [("list", ""), ("install", "six")]
+    assert pip_calls('pip_uninstall("num")') == [("uninstall", "num")]
+    assert pip_calls('pip_install("six; rm -rf /")') == []
+    assert matching_distribution("numpy", ["numpy", "pillow"]) == "numpy"
+    assert matching_distribution("Pillow", ["pillow"]) == "pillow"
+    assert matching_distribution("num", ["numpy"]) is None
+    assert matching_distribution("six; rm", ["six"]) is None
+    bad_live = "import pygame\ndef frame(n):\n    return n\nshow_frames(frame)\n"
+    assert live_needs_rewrite(bad_live)
+    good_live = "from PIL import Image\ndef frame(n):\n    return Image.new('RGB', (8, 8))\nshow_frames(frame)\n"
+    assert not live_needs_rewrite(good_live)
     assert user_wants_video(video)
     assert video_seconds("мяч плавает в море") == 5
     assert video_seconds("на 10 секунд") == 10

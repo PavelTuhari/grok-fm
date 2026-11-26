@@ -277,3 +277,47 @@ def find_ffprobe(ffmpeg):
     if os.access(sibling, os.X_OK):
         return sibling
     return "ffprobe"
+
+
+def window_bin():
+    chosen = os.environ.get("GROK_FM_WINDOW")
+    if chosen:
+        return chosen
+    return str(Path.home() / "grok-fm" / "bin" / "fm-window")
+
+
+def show_frames(draw, fps=15, seconds=None):
+    """Show frames from draw(n). Nothing is written to disk."""
+    viewer = window_bin()
+    if not os.access(viewer, os.X_OK):
+        raise SystemExit("show_frames: окно не собрано")
+    delay = 1.0 / max(1, min(30, int(fps)))
+    deadline = time.monotonic() + float(seconds) if seconds else None
+    proc = subprocess.Popen([viewer], stdin=subprocess.PIPE)
+    index = 0
+    try:
+        while proc.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            image = draw(index).convert("RGB")
+            width, height = image.size
+            if width < 1 or height < 1 or width > 1920 or height > 1920:
+                raise SystemExit("show_frames: кадр вне 1...1920")
+            proc.stdin.write(width.to_bytes(4, "little"))
+            proc.stdin.write(height.to_bytes(4, "little"))
+            proc.stdin.write(image.tobytes())
+            proc.stdin.flush()
+            index += 1
+            time.sleep(delay)
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
