@@ -11,6 +11,7 @@ OpenAI `tool_calls`. This proxy strips those fields, forces the model id
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -564,6 +565,9 @@ def write_code_command(source):
     return command
 
 
+RUN_LINK_AFTER = re.compile(r"\s*\[Запуск\]\(file://")
+
+
 def attach_run_links(text):
     """Put a Запуск link after each Python fence. The TUI already draws [Copy]."""
     if not text or "```" not in text:
@@ -574,6 +578,8 @@ def attach_run_links(text):
         parts.append(text[cursor:match.end()])
         cursor = match.end()
         if not fence_is_python(match.group(1), match.group(2)):
+            continue
+        if RUN_LINK_AFTER.match(text[match.end():]):
             continue
         link = "[Запуск]({0})".format(write_code_command(match.group(2)).as_uri())
         parts.append("\n" + link + "\n")
@@ -658,6 +664,138 @@ def rewrite_sse_chunk(state, chunk):
         out.append(rewrite_sse_event(state, event))
         out.append("\n\n")
     return "".join(out).encode("utf-8")
+
+
+def session_dir():
+    return Path.home() / ".grok-fm" / "sessions"
+
+
+def history_line_linked(obj):
+    """Assistant text only. System and user fences stay as stored."""
+    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+        return None
+    content = obj.get("content")
+    if not isinstance(content, str) or "```" not in content:
+        return None
+    linked = attach_run_links(content)
+    if linked == content:
+        return None
+    obj["content"] = linked
+    return obj
+
+
+def update_line_linked(obj):
+    """The replay chunk the screen reads when a session opens again."""
+    if not isinstance(obj, dict):
+        return None
+    params = obj.get("params")
+    if not isinstance(params, dict):
+        return None
+    update = params.get("update")
+    if not isinstance(update, dict) or update.get("sessionUpdate") != "agent_message_chunk":
+        return None
+    content = update.get("content")
+    if not isinstance(content, dict):
+        return None
+    text = content.get("text")
+    if not isinstance(text, str) or "```" not in text:
+        return None
+    linked = attach_run_links(text)
+    if linked == text:
+        return None
+    content["text"] = linked
+    return obj
+
+
+def rewrite_jsonl(path, edit):
+    """Insert missing Запуск links. A torn write is left for the next pass."""
+    lock_path = Path(str(path) + ".lock")
+    try:
+        lock_path.touch(exist_ok=True)
+        lock = open(lock_path, "a")
+    except OSError as exc:
+        print("run links lock {0}: {1}".format(path, exc), flush=True)
+        return 0
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            original = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print("run links read {0}: {1}".format(path, exc), flush=True)
+            return 0
+        changed = 0
+        lines = []
+        for line in original.splitlines():
+            if "```" not in line:
+                lines.append(line)
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                return 0
+            edited = edit(obj)
+            if edited is None:
+                lines.append(line)
+                continue
+            lines.append(json.dumps(edited, ensure_ascii=False, separators=(",", ":")))
+            changed += 1
+        if not changed:
+            return 0
+        text = "\n".join(lines)
+        if original.endswith("\n"):
+            text += "\n"
+        temporary = path.with_name(path.name + ".link.tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+        print("run links file={0} waves={1}".format(path, changed), flush=True)
+        return changed
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def backfill_run_links(root=None):
+    root = Path(root) if root else session_dir()
+    if not root.is_dir():
+        return 0
+    total = 0
+    for name, edit in (
+        ("chat_history.jsonl", history_line_linked),
+        ("updates.jsonl", update_line_linked),
+    ):
+        for path in root.rglob(name):
+            if path.is_file():
+                total += rewrite_jsonl(path, edit)
+    return total
+
+
+def watch_run_links():
+    """A live window rewrites history from memory on the way out. Put the link back."""
+    seen = {}
+    while True:
+        root = session_dir()
+        current = {}
+        if root.is_dir():
+            for name in ("chat_history.jsonl", "updates.jsonl"):
+                for path in root.rglob(name):
+                    try:
+                        current[path] = path.stat().st_mtime_ns
+                    except OSError:
+                        continue
+        for path, mtime in current.items():
+            if seen.get(path) == mtime:
+                continue
+            edit = history_line_linked if path.name == "chat_history.jsonl" else update_line_linked
+            try:
+                rewrite_jsonl(path, edit)
+                seen[path] = path.stat().st_mtime_ns
+            except Exception as exc:
+                print("run links {0}: {1}".format(path, exc), flush=True)
+                seen[path] = mtime
+        for path in list(seen):
+            if path not in current:
+                del seen[path]
+        time.sleep(1)
 
 
 def assistant_reply(raw, streamed):
@@ -1751,6 +1889,7 @@ def self_test():
     linked = attach_run_links("вот\n```python\nprint(1)\n```\nдальше\n```json\n{}\n```\n")
     assert linked.count("[Запуск](file://") == 1
     assert linked.index("[Запуск]") < linked.index("дальше")
+    assert attach_run_links(linked).count("[Запуск](file://") == 1
     state = {"text": "", "done": set()}
     first = consume_code_delta(state, "```python\nprint(2)\n")
     second = consume_code_delta(state, "```\nхвост")
@@ -1780,6 +1919,56 @@ def self_test():
     taken = video_program(ahead)
     assert "assemble_video('frames')" in taken and "INFO" not in taken
     assert is_poison("![Пляж](https://example.com/beach-image.jpg)")
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="grok-fm-links-"))
+    session = root / "s"
+    session.mkdir()
+    (session / "chat_history.jsonl").write_text(
+        "\n".join([
+            json.dumps({"type": "system", "content": "```python\nprint(9)\n```"}, ensure_ascii=False, separators=(",", ":")),
+            json.dumps({"type": "user", "content": "```python\nprint(8)\n```"}, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(
+                {"type": "assistant", "content": "код\n```python\nprint(7)\n```\nконец\n```json\n{}\n```\n"},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (session / "updates.jsonl").write_text(
+        json.dumps(
+            {"method": "session/update", "params": {"update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "```python\nprint(6)\n```"},
+            }}},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ) + "\n" +
+        json.dumps(
+            {"method": "session/update", "params": {"update": {
+                "sessionUpdate": "user_message_chunk",
+                "content": {"type": "text", "text": "```python\nprint(5)\n```"},
+            }}},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ) + "\n",
+        encoding="utf-8",
+    )
+    assert backfill_run_links(root) == 2
+    assert backfill_run_links(root) == 0
+    history = (session / "chat_history.jsonl").read_text(encoding="utf-8")
+    assert history.count("[Запуск](file://") == 1
+    for line in history.splitlines():
+        item = json.loads(line)
+        if item["type"] != "assistant":
+            assert "[Запуск]" not in item["content"]
+        else:
+            assert item["content"].index("[Запуск]") < item["content"].index("конец")
+            assert "```json" in item["content"]
+    updates = (session / "updates.jsonl").read_text(encoding="utf-8")
+    assert updates.count("[Запуск](file://") == 1
+    user_chunk = json.loads(updates.splitlines()[1])
+    assert "[Запуск]" not in user_chunk["params"]["update"]["content"]["text"]
     print("fm_openai_proxy self-test passed")
     return 0
 
@@ -1970,6 +2159,7 @@ def serve():
         "grok-fm proxy on http://{0}:{1} -> fm {2}".format(PROXY_HOST, PROXY_PORT, FM_PORT),
         flush=True,
     )
+    threading.Thread(target=watch_run_links, name="run-links", daemon=True).start()
     try:
         server.serve_forever()
     finally:
@@ -1980,6 +2170,9 @@ def serve():
 def main(argv):
     if "--self-test" in argv:
         return self_test()
+    if "--link-history" in argv:
+        print(backfill_run_links())
+        return 0
     if "--passport" in argv:
         index = argv.index("--passport")
         return passport_command(argv[index + 1 :])
