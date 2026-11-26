@@ -1803,6 +1803,74 @@ def ask_for_task(task):
         return ask_model(task, 500, temperature=0, mark=False)
 
 
+def cycle_request(messages):
+    user = last_user_text(messages)
+    return bool(FOR_TOPIC.search(user or "") or parse_for_loops(user or ""))
+
+
+def bare_cycle_reply(text):
+    cleaned = (text or "").strip().strip(".")
+    if not cleaned or parse_for_loops(text or ""):
+        return False
+    return parse_count(cleaned) is not None
+
+
+def format_loop(spec):
+    return (
+        "grok-fm-for(" + spec["var"] + "=" + str(spec["start"]) + ";"
+        + spec["var"] + spec["op"] + str(spec["stop"]) + ";"
+        + spec["var"] + "++) { " + spec["body"] + " }"
+    )
+
+
+def present_cycle_reply(user, reply):
+    """The chat must not show the bare digit the model emits for a cycle."""
+    if not (FOR_TOPIC.search(user or "") or parse_for_loops(user or "")):
+        return reply
+    if not bare_cycle_reply(reply):
+        return reply
+    existing = parse_for_loops(user)
+    if existing:
+        return format_loop(existing[0])
+    count = number_in_request(user)
+    task = strip_repeat_task(user)
+    if count and task:
+        if count > MAX_FOR_STEPS:
+            count = MAX_FOR_STEPS
+        return "grok-fm-for(i=0;i<" + str(count) + ";i++) { grok-fm-for(i). " + task + " }"
+    return "Цикл запущен. Шаги идут по очереди в окне Терминала, чат можно продолжать."
+
+
+def cycle_sse(text):
+    chunk = {
+        "id": "grok-fm",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": text},
+            "finish_reason": "stop",
+        }],
+    }
+    return (
+        "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+        + "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+
+def rewrite_cycle_completion(messages, raw):
+    reply = assistant_reply(raw, False)
+    shown = present_cycle_reply(last_user_text(messages), reply)
+    if shown == reply:
+        return raw
+    payload = json.loads(raw.decode("utf-8", "replace"))
+    for choice in payload.get("choices") or []:
+        message = choice.get("message")
+        if isinstance(message, dict):
+            message["content"] = shown
+    print("cycle reply replaced {0!r}".format((reply or "")[:40]), flush=True)
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
 def run_model_for(messages, reply):
     """Repeat a task only from the loop the model wrote."""
     loops = parse_for_loops(reply)
@@ -2169,6 +2237,14 @@ def self_test():
     assert FOR_TOPIC.search("напиши  10 разных стихотворений в режиме цикла")
     assert FOR_TOPIC.search(poem)
     assert not FOR_TOPIC.search("напиши стихотворение")
+    shown_cycle = present_cycle_reply("напиши  10 разных стихотворений в режиме цикла", "5")
+    assert shown_cycle.startswith("grok-fm-for(i=0;i<10;")
+    assert "напиши случайное стихотворение" in shown_cycle
+    assert parse_count(shown_cycle) is None
+    same = present_cycle_reply("сгенерируй 10 разных стихотворений в режиме цикла", "3")
+    assert "i<10" in same and "сгенерируй случайное стихотворение" in same
+    assert present_cycle_reply("кто ты", "5") == "5"
+    assert present_cycle_reply(poem, "Сейчас запущу цикл.") == "Сейчас запущу цикл."
     assert strip_repeat_task("повтори 4 раза отдельным заданием: назови число") == "назови число"
     assert parse_count("10") == 10 and parse_count("0") == 0 and parse_count("нет") is None
     saved_ask = ask_model
@@ -2468,7 +2544,7 @@ class Handler(BaseHTTPRequestHandler):
             if not body["stream"]:
                 data = response.read()
                 connection.close()
-                shown = rewrite_completion_links(data)
+                shown = rewrite_completion_links(rewrite_cycle_completion(body["messages"], data))
                 self.send_header("Content-Length", str(len(shown)))
                 self.end_headers()
                 self.wfile.write(shown)
@@ -2476,21 +2552,40 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.end_headers()
                 chunks = []
+                cycle = cycle_request(body["messages"])
                 link_state = {"text": "", "buf": "", "done": set()}
+                raw = b""
                 try:
                     while True:
                         chunk = response.read(65536)
                         if not chunk:
                             break
                         chunks.append(chunk)
-                        self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                        if not cycle:
+                            self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                            self.wfile.flush()
+                    raw = b"".join(chunks)
+                    if cycle:
+                        reply = assistant_reply(raw, True)
+                        shown = present_cycle_reply(last_user_text(body["messages"]), reply)
+                        if shown != reply:
+                            print("cycle reply replaced {0!r}".format((reply or "")[:40]), flush=True)
+                            self.wfile.write(cycle_sse(shown))
+                        else:
+                            link_state = {"text": "", "buf": "", "done": set()}
+                            for chunk in chunks:
+                                self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                            if link_state.get("buf"):
+                                self.wfile.write(
+                                    rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8")
+                                )
                         self.wfile.flush()
-                    if link_state.get("buf"):
+                    elif link_state.get("buf"):
                         self.wfile.write(rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8"))
                         self.wfile.flush()
                 finally:
                     connection.close()
-                pending = (body["messages"], b"".join(chunks), True)
+                pending = (body["messages"], raw, True)
         if pending:
             maybe_run_python(*pending)
 
