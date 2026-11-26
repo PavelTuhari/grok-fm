@@ -306,14 +306,15 @@ def model_asks_to_run(messages, reply):
     return False
 
 
-def ask_model(prompt, max_tokens):
-    """One short completion from the on-device model. Not sent back through this proxy."""
+def ask_model(prompt, max_tokens, temperature=0, mark=True):
+    """One completion from the on-device model. Not sent back through this proxy."""
+    content = DECIDE_MARK + "\n" + prompt if mark else prompt
     payload = json.dumps(
         {
             "model": "system",
-            "messages": [{"role": "user", "content": DECIDE_MARK + "\n" + prompt}],
+            "messages": [{"role": "user", "content": content}],
             "max_tokens": max_tokens,
-            "temperature": 0,
+            "temperature": temperature,
             "stream": False,
         }
     ).encode("utf-8")
@@ -1557,6 +1558,164 @@ def run_pip_action(action, name):
     return (text or "(пусто)") + "\n", result.returncode
 
 
+FOR_HEAD = re.compile(
+    r"grok-fm-for\(\s*([A-Za-z_]\w*)\s*=\s*(-?\d+)\s*;\s*"
+    r"\1\s*(<=|>=|<|>)\s*(-?\d+)\s*;\s*\1\s*\+\+\s*\)\s*\{"
+)
+FOR_TOPIC = re.compile(
+    r"grok-fm-for|\d+\s*раз|повтор(?:и|яй|ять|ени)|несколько\s+раз|каждый\s+раз",
+    re.IGNORECASE,
+)
+MAX_FOR_STEPS = 20
+
+
+def compare_for(value, op, stop):
+    if op == "<":
+        return value < stop
+    if op == "<=":
+        return value <= stop
+    if op == ">":
+        return value > stop
+    if op == ">=":
+        return value >= stop
+    return False
+
+
+def parse_for_loops(text):
+    """The loop line the model wrote. The shell does not invent the bounds."""
+    found = []
+    source = text or ""
+    for match in FOR_HEAD.finditer(source):
+        depth = 1
+        index = match.end()
+        while index < len(source) and depth:
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+            index += 1
+        if depth:
+            continue
+        body = source[match.end():index - 1].strip()
+        if not body:
+            continue
+        found.append({
+            "var": match.group(1),
+            "start": int(match.group(2)),
+            "op": match.group(3),
+            "stop": int(match.group(4)),
+            "body": body,
+        })
+    return found
+
+
+def for_values(spec):
+    value = spec["start"]
+    values = []
+    while len(values) < MAX_FOR_STEPS and compare_for(value, spec["op"], spec["stop"]):
+        values.append(value)
+        value += 1
+    return values, compare_for(value, spec["op"], spec["stop"])
+
+
+def for_task(body, var, value):
+    return re.sub(
+        r"grok-fm-for\(\s*" + re.escape(var) + r"\s*\)",
+        str(value),
+        body,
+    ).strip()
+
+
+def parse_count(text):
+    cleaned = (text or "").strip().strip(".")
+    if re.fullmatch(r"\d{1,3}", cleaned):
+        return int(cleaned)
+    return None
+
+
+def strip_repeat_task(user_text):
+    """The task words. The step count stays in the loop, not in each step."""
+    loops = parse_for_loops(user_text)
+    if loops:
+        return loops[0]["body"]
+    text = user_text or ""
+    text = re.sub(r"(?i)\bповтор(?:ить|и|яй|ять)?\s+\d+\s*раза?\b", " ", text)
+    text = re.sub(r"(?i)\b\d+\s*раза?\b", " ", text)
+    text = re.sub(r"(?i)\bнесколько\s+раз\b", " ", text)
+    text = re.sub(r"(?i)\bкаждый\s+раз\b", " ", text)
+    text = re.sub(r"(?i)\bотдельн\w*\s+задани\w*\s*:?", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" \t.:;-")
+    return text
+
+
+def model_plan_for(user_text):
+    """fm decides how many steps. A loop line already in the request is kept."""
+    existing = parse_for_loops(user_text)
+    if existing:
+        print("for plan from request", flush=True)
+        return existing
+    prompt = (
+        "Сколько раз повторить отдельное задание? Одно целое число. Если повтора нет, 0.\n"
+        "Просьба: {0}"
+    ).format((user_text or "")[:800])
+    try:
+        text = ask_model(prompt, 8)
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        print("for count failed: {0}".format(exc), flush=True)
+        return []
+    print("for count={0!r}".format(text[:40].replace("\n", " ")), flush=True)
+    count = parse_count(text)
+    if not count:
+        return []
+    task = strip_repeat_task(user_text)
+    if not task:
+        return []
+    line = "grok-fm-for(i=0;i<" + str(count) + ";i++) { grok-fm-for(i). " + task + " }"
+    print("for plan {0}".format(line[:180]), flush=True)
+    return parse_for_loops(line)
+
+
+def execute_for_loops(loops, ask):
+    """Each step is its own model call. Earlier steps are not sent again."""
+    blocks = []
+    for spec in loops:
+        values, truncated = for_values(spec)
+        if not values:
+            blocks.append("шагов нет")
+            continue
+        for value in values:
+            task = for_task(spec["body"], spec["var"], value)
+            try:
+                answer = ask(task)
+            except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError) as exc:
+                answer = "ошибка: {0}".format(exc)
+            blocks.append("grok-fm-for {0}={1}\n{2}".format(
+                spec["var"], value, (answer or "").strip() or "(пусто)"
+            ))
+        if truncated:
+            blocks.append("дальше не пошло: больше {0} шагов".format(MAX_FOR_STEPS))
+    return "\n\n".join(blocks) + "\n"
+
+
+def ask_for_task(task):
+    try:
+        return ask_model(task, 500, temperature=0.7, mark=False)
+    except urllib.error.HTTPError:
+        return ask_model(task, 500, temperature=0, mark=False)
+
+
+def run_model_for(messages, reply):
+    """Repeat a task only from the loop the model wrote."""
+    loops = parse_for_loops(reply)
+    user = last_user_text(messages)
+    if not loops and (FOR_TOPIC.search(user or "") or parse_for_loops(user)):
+        loops = model_plan_for(user)
+    if not loops:
+        return None
+    shown = execute_for_loops(loops, ask_for_task)
+    return open_python_terminal("print(" + repr(shown) + ")\n")
+
+
 def run_model_pip(messages, reply):
     """Run pip only from the model's internal command. No grok-fm arguments."""
     calls = pip_calls(reply)
@@ -1633,6 +1792,9 @@ def run_live_request(messages, reply):
 
 def maybe_run_python(messages, raw, streamed, launch=None):
     reply = assistant_reply(raw, streamed)
+    repeated = run_model_for(messages, reply)
+    if repeated:
+        return repeated
     pip_shown = run_model_pip(messages, reply)
     if pip_shown:
         return pip_shown
@@ -1875,6 +2037,62 @@ def self_test():
         "    return img\n"
     )
     assert "save" not in kept and kept.strip().endswith("show_frames(frame)")
+    sample_for = "grok-fm-for(i=0;i<10;i++) {grok-fm-for(i). сгенерируй случайное стихотворение }"
+    loops = parse_for_loops(sample_for)
+    assert len(loops) == 1 and loops[0]["var"] == "i" and loops[0]["stop"] == 10
+    values, truncated = for_values(loops[0])
+    assert values == list(range(10)) and not truncated
+    assert for_task(loops[0]["body"], "i", 3) == "3. сгенерируй случайное стихотворение"
+    inclusive, _more = for_values({"start": 0, "op": "<=", "stop": 2})
+    assert inclusive == [0, 1, 2]
+    wide, cut = for_values({"start": 0, "op": "<", "stop": 100})
+    assert wide == list(range(MAX_FOR_STEPS)) and cut
+    assert parse_for_loops("нет") == []
+    assert not FOR_TOPIC.search("напиши стихотворение")
+    assert not FOR_TOPIC.search("кто ты")
+    assert FOR_TOPIC.search("10 раз сгенерируй случайное стихотворение")
+    seen = []
+
+    def fake_ask(task):
+        seen.append(task)
+        return "стих {0}".format(len(seen))
+
+    shown = execute_for_loops(parse_for_loops(
+        "grok-fm-for(n=0;n<2;n++) { grok-fm-for(n). скажи да }"
+    ), fake_ask)
+    assert seen == ["0. скажи да", "1. скажи да"]
+    assert "стих 1" in shown and "стих 2" in shown
+    assert "стих 1" not in seen[1]
+    poem = "10 раз сгенерируй случайное стихотворение"
+    assert strip_repeat_task(poem) == "сгенерируй случайное стихотворение"
+    assert strip_repeat_task("повтори 4 раза отдельным заданием: назови число") == "назови число"
+    assert parse_count("10") == 10 and parse_count("0") == 0 and parse_count("нет") is None
+    saved_ask = ask_model
+
+    def capture_ask(prompt, max_tokens, temperature=0, mark=True):
+        capture_ask.prompt = prompt
+        capture_ask.calls += 1
+        return "10"
+
+    capture_ask.calls = 0
+    globals()["ask_model"] = capture_ask
+    try:
+        planned = model_plan_for(poem)
+        assert capture_ask.calls == 1
+        assert "Сколько раз" in capture_ask.prompt
+        assert for_values(planned[0])[0] == list(range(10))
+        assert planned[0]["body"] == "grok-fm-for(i). сгенерируй случайное стихотворение"
+        assert model_plan_for(sample_for)[0]["stop"] == 10
+        assert capture_ask.calls == 1
+        capture_ask.answer = "0"
+
+        def zero_ask(prompt, max_tokens, temperature=0, mark=True):
+            return "0"
+
+        globals()["ask_model"] = zero_ask
+        assert model_plan_for("повтори 2 раза: скажи да") == []
+    finally:
+        globals()["ask_model"] = saved_ask
     assert pip_calls('pip_list()\npip_install("six")\n') == [("list", ""), ("install", "six")]
     assert pip_calls('pip_uninstall("num")') == [("uninstall", "num")]
     assert pip_calls('pip_install("six; rm -rf /")') == []
