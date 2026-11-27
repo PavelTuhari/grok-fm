@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import unquote, urlparse
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -211,6 +212,25 @@ def bare_calls(reply):
     return names
 
 
+def clean_python_source(source):
+    """Drop the shell's launch mark when the model copies it into the program."""
+    kept = []
+    for line in (source or "").splitlines():
+        stripped = line.strip()
+        if re.fullmatch(r"(?:#\s*)?\[Запуск\](?:\([^)]*\))?", stripped):
+            continue
+        if re.fullmatch(r"#\s*Запуск", stripped):
+            continue
+        if RUN_CALL.fullmatch(stripped):
+            continue
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if not kept:
+        return ""
+    return "\n".join(kept) + "\n"
+
+
 def extract_python(text):
     """Pull the model's own Python out of one message. Prose and the launch call stay out."""
     if not text:
@@ -228,8 +248,7 @@ def extract_python(text):
         if start is None:
             return None
         source = "\n".join(lines[start:])
-    kept = [line for line in source.splitlines() if not RUN_CALL.fullmatch(line.strip())]
-    source = "\n".join(kept).strip()
+    source = clean_python_source(source).strip()
     if not source or not re.search(r"^(?:import |from |def |class )", source, re.MULTILINE):
         return None
     return source + "\n"
@@ -548,6 +567,7 @@ def fence_is_python(lang, body):
 
 def write_code_command(source):
     """Save one Python block and the Terminal launcher next to it."""
+    source = clean_python_source(source)
     directory = Path.home() / ".grok-fm" / "run"
     directory.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -556,7 +576,7 @@ def write_code_command(source):
     while path.exists():
         serial += 1
         path = directory / "code-{0}-{1}-{2}.py".format(stamp, os.getpid(), serial)
-    path.write_text(source if source.endswith("\n") else source + "\n", encoding="utf-8")
+    path.write_text(source, encoding="utf-8")
     command = path.with_suffix(".command")
     command.write_text(
         "#!/bin/zsh\nexport PYTHONPATH={0}${{PYTHONPATH:+:$PYTHONPATH}}\n{1} {2}\n".format(
@@ -570,55 +590,180 @@ def write_code_command(source):
     return command
 
 
-RUN_LINK_AFTER = re.compile(r"\s*\[Запуск\]\(file://")
+RUN_LINK_AFTER = re.compile(r"\s*(\[Запуск\]\(file://[^)]+\))")
+LAUNCH_LINK = re.compile(r"\[Запуск\]\(file://[^)]+\)")
+BARE_LAUNCH = re.compile(r"(?m)^[ \t]*\[Запуск\][ \t]*\n?")
 
 
-def attach_run_links(text):
-    """Put a Запуск link after each Python fence. The TUI already draws [Copy]."""
+def file_uri_to_path(uri):
+    if not uri or not uri.startswith("file:"):
+        return None
+    path = unquote(urlparse(uri).path)
+    if not path:
+        return None
+    return Path(path)
+
+
+def link_target_ok(link, source):
+    """Keep a real launcher. Rewrite its program if [Запуск] was saved inside it."""
+    if not LAUNCH_LINK.fullmatch(link):
+        return False
+    command = file_uri_to_path(link[len("[Запуск]("):-1])
+    run_dir = (Path.home() / ".grok-fm" / "run").resolve()
+    if command is None or command.suffix != ".command":
+        return False
+    try:
+        if command.parent.resolve() != run_dir or not command.is_file():
+            return False
+        current = command.with_suffix(".py").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    text = source if source.endswith("\n") else source + "\n"
+    if current != text:
+        try:
+            command.with_suffix(".py").write_text(text, encoding="utf-8")
+        except OSError:
+            return False
+    return True
+
+
+def attach_run_links(text, cache=None):
+    """Put one real Запуск link after each Python fence. Drop marks the model copied."""
     if not text or "```" not in text:
         return text
-    parts = []
+    if cache is None:
+        cache = {}
+    pieces = []
     cursor = 0
     for match in CODE_FENCE.finditer(text):
-        parts.append(text[cursor:match.end()])
+        pieces.append(text[cursor:match.start()])
+        lang, body = match.group(1), match.group(2)
+        if not fence_is_python(lang, body):
+            pieces.append(match.group(0))
+            cursor = match.end()
+            continue
+        body = clean_python_source(body)
+        if not fence_is_python(lang, body):
+            pieces.append(match.group(0))
+            cursor = match.end()
+            continue
+        rebuilt = "```{0}\n{1}```".format(lang, body if body.endswith("\n") else body + "\n")
+        found = RUN_LINK_AFTER.match(text[match.end():])
+        if found and link_target_ok(found.group(1), body) and match.group(0) == rebuilt:
+            # Keep the fence and the link already after it, including their spacing.
+            pieces.append(text[match.start():match.end() + found.end()])
+            cursor = match.end() + found.end()
+            cache[body] = found.group(1)
+            continue
+        link = None
         cursor = match.end()
-        if not fence_is_python(match.group(1), match.group(2)):
-            continue
-        if RUN_LINK_AFTER.match(text[match.end():]):
-            continue
-        link = "[Запуск]({0})".format(write_code_command(match.group(2)).as_uri())
-        parts.append("\n" + link + "\n")
-    parts.append(text[cursor:])
-    return "".join(parts)
+        if found:
+            cursor = match.end() + found.end()
+            if link_target_ok(found.group(1), body):
+                link = found.group(1)
+                cache[body] = link
+        if link is None:
+            link = cache.get(body)
+            if link is None or not link_target_ok(link, body):
+                link = "[Запуск]({0})".format(write_code_command(body).as_uri())
+                cache[body] = link
+        pieces.append(rebuilt)
+        pieces.append("\n" + link + "\n")
+    tail = text[cursor:]
+    tail = LAUNCH_LINK.sub("", tail)
+    tail = BARE_LAUNCH.sub("", tail)
+    pieces.append(tail)
+    return "".join(pieces)
+
+
+def strip_leading_identity(text):
+    """The who-are-you sentence only. A longer answer keeps the rest."""
+    if not text:
+        return text
+    lead = text.lstrip()
+    if not lead.startswith(IDENTITY):
+        return text
+    rest = lead[len(IDENTITY):]
+    if not rest.strip():
+        return text
+    return rest.lstrip("\n")
+
+
+def strip_identity_completion(raw):
+    """Drop a leading who-are-you sentence from a finished completion."""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError, AttributeError):
+        return raw
+    changed = False
+    for choice in payload.get("choices") or []:
+        message = choice.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, str):
+            stripped = strip_leading_identity(content)
+            if stripped != content:
+                message["content"] = stripped
+                changed = True
+    if not changed:
+        return raw
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def clean_python_fences(text):
+    """Rewrite Python fences with the launch mark removed. Does not write a file."""
+    def replacer(match):
+        lang, body = match.group(1), match.group(2)
+        if not fence_is_python(lang, body):
+            return match.group(0)
+        cleaned = clean_python_source(body)
+        if not cleaned.endswith("\n"):
+            cleaned += "\n"
+        return "```{0}\n{1}```".format(lang, cleaned)
+
+    return CODE_FENCE.sub(replacer, text)
+
+
+def strip_shell_chrome(text):
+    """Hide launch links from the model so it does not copy them into a program."""
+    if not text:
+        return text
+    if "```" in text:
+        text = clean_python_fences(text)
+    text = LAUNCH_LINK.sub("", text)
+    text = BARE_LAUNCH.sub("", text)
+    text = re.sub(r"(?m)^[ \t]*#\s*Запуск[ \t]*\n?", "", text)
+    return strip_leading_identity(text)
+
+
+def visible_model_text(text, hide_identity):
+    """Hold an unfinished identity sentence or an open fence. Show the closed part."""
+    if not text:
+        return ""
+    if hide_identity:
+        lead = text.lstrip()
+        extra = lead.startswith(IDENTITY) and lead[len(IDENTITY):].strip()
+        if identity_so_far(lead) and not extra:
+            return ""
+        text = strip_leading_identity(text)
+    if text.count("```") % 2 == 1:
+        text = text[: text.rfind("```")]
+    return text
 
 
 def consume_code_delta(state, delta):
-    """Insert Запуск into the new slice when a Python fence closes there."""
+    """Show closed Python without a copied [Запуск], then one real link."""
     if not isinstance(delta, str) or not delta:
         return delta
-    base = state.get("text") or ""
-    state["text"] = base + delta
-    inserts = []
-    done = state.setdefault("done", set())
-    for match in CODE_FENCE.finditer(state["text"]):
-        end = match.end()
-        if end <= len(base) or end in done:
-            continue
-        if not fence_is_python(match.group(1), match.group(2)):
-            done.add(end)
-            continue
-        inserts.append((end, "\n[Запуск]({0})\n".format(write_code_command(match.group(2)).as_uri())))
-        done.add(end)
-    if not inserts:
-        return delta
-    out = []
-    cursor = len(base)
-    for end, link in inserts:
-        out.append(state["text"][cursor:end])
-        out.append(link)
-        cursor = end
-    out.append(state["text"][cursor:])
-    return "".join(out)
+    state["text"] = (state.get("text") or "") + delta
+    shown = visible_model_text(state["text"], state.get("hide_identity"))
+    shown = attach_run_links(shown, state.setdefault("links", {}))
+    emitted = state.get("emitted") or ""
+    if shown.startswith(emitted):
+        fresh = shown[len(emitted):]
+    else:
+        fresh = shown
+    state["emitted"] = shown
+    return fresh
 
 
 def rewrite_completion_links(raw):
@@ -2184,6 +2329,8 @@ def rewrite_request(payload, passport=None):
             text = kept
         else:
             text = quiet_shell(text)
+        if role == "assistant":
+            text = strip_shell_chrome(text)
         if not text and role != "assistant":
             continue
         messages.append({"role": role, "content": text})
@@ -2589,6 +2736,38 @@ def self_test():
     assert updates.count("[Запуск](file://") == 1
     user_chunk = json.loads(updates.splitlines()[1])
     assert "[Запуск]" not in user_chunk["params"]["update"]["content"]["text"]
+    copied = (
+        IDENTITY
+        + "\n\nЭтот алгоритм создает массив.\n```python\nimport random\n"
+        + "matrix = [[random.randint(1, 10) for _ in range(5)] for _ in range(3)]\n"
+        + "for row in matrix:\n    print(row)\n# Запуск\n[Запуск]\n```\n"
+        + "[Запуск](file:///Users/pt/.grok-fm/run/matrix-display-20261127-001234-56789.command)\n"
+    )
+    shown = attach_run_links(strip_leading_identity(copied))
+    assert not shown.lstrip().startswith("Я системная"), shown[:80]
+    assert "# Запуск" not in shown and "matrix-display" not in shown
+    assert shown.count("[Запуск](file://") == 1
+    again = attach_run_links(shown)
+    uri = re.search(r"\[Запуск\]\((file://[^)]+)\)", shown).group(1)
+    assert uri in again and again.count("[Запуск](file://") == 1
+    command = file_uri_to_path(uri)
+    ran = subprocess.run([str(command)], capture_output=True, text=True, timeout=20)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.count("\n") == 3, ran.stdout
+    assert "[Запуск]" not in command.with_suffix(".py").read_text(encoding="utf-8")
+    chrome_body, _chrome_removed = rewrite_request(
+        {
+            "model": "grok",
+            "messages": [
+                {"role": "user", "content": "напиши массив"},
+                {"role": "assistant", "content": copied},
+            ],
+            "max_tokens": 30,
+        },
+        passport="P",
+    )
+    sent = chrome_body["messages"][2]["content"]
+    assert "import random" in sent and "Запуск" not in sent and not sent.startswith(IDENTITY)
     assert reply_is_identity(IDENTITY)
     assert reply_is_identity("  " + IDENTITY + "\n")
     assert not reply_is_identity(IDENTITY + " Ещё текст.")
@@ -2781,7 +2960,10 @@ class Handler(BaseHTTPRequestHandler):
                 recovered = recover_identity_duck(path, body, reply)
                 if recovered:
                     data, body = recovered
-                shown = rewrite_completion_links(rewrite_cycle_completion(body["messages"], data))
+                display = data
+                if not asks_who(body["messages"]):
+                    display = strip_identity_completion(data)
+                shown = rewrite_completion_links(rewrite_cycle_completion(body["messages"], display))
                 self.send_header("Content-Length", str(len(shown)))
                 self.end_headers()
                 self.wfile.write(shown)
@@ -2791,9 +2973,13 @@ class Handler(BaseHTTPRequestHandler):
                 chunks = []
                 cycle = cycle_request(body["messages"])
                 who = asks_who(body["messages"])
-                link_state = {"text": "", "buf": "", "done": set()}
-                hold = []
-                passthrough = cycle or who
+                link_state = {
+                    "text": "",
+                    "buf": "",
+                    "done": set(),
+                    "links": {},
+                    "hide_identity": not who and not cycle,
+                }
                 raw = b""
                 try:
                     while True:
@@ -2803,17 +2989,7 @@ class Handler(BaseHTTPRequestHandler):
                         chunks.append(chunk)
                         if cycle:
                             continue
-                        if passthrough:
-                            self.wfile.write(rewrite_sse_chunk(link_state, chunk))
-                            self.wfile.flush()
-                            continue
-                        hold.append(chunk)
-                        if identity_so_far(assistant_reply(b"".join(hold), True)):
-                            continue
-                        passthrough = True
-                        for held in hold:
-                            self.wfile.write(rewrite_sse_chunk(link_state, held))
-                        hold = []
+                        self.wfile.write(rewrite_sse_chunk(link_state, chunk))
                         self.wfile.flush()
                     raw = b"".join(chunks)
                 finally:
@@ -2825,7 +3001,7 @@ class Handler(BaseHTTPRequestHandler):
                         print("cycle reply replaced {0!r}".format((reply or "")[:40]), flush=True)
                         self.wfile.write(cycle_sse(shown))
                     else:
-                        link_state = {"text": "", "buf": "", "done": set()}
+                        link_state = {"text": "", "buf": "", "done": set(), "links": {}}
                         for chunk in chunks:
                             self.wfile.write(rewrite_sse_chunk(link_state, chunk))
                         if link_state.get("buf"):
@@ -2837,7 +3013,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     reply = assistant_reply(raw, True)
                     recovered = None
-                    if not passthrough and reply_is_identity(reply):
+                    if reply_is_identity(reply) and not who:
                         recovered = recover_identity_duck(path, body, reply)
                     if recovered:
                         data, body = recovered
@@ -2845,14 +3021,14 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         pending = (body["messages"], data, False)
                     else:
-                        if not passthrough:
-                            for held in hold:
-                                self.wfile.write(rewrite_sse_chunk(link_state, held))
-                        if link_state.get("buf"):
+                        if not link_state.get("emitted") and reply and not who:
+                            self.wfile.write(cycle_sse(strip_leading_identity(reply)))
+                            self.wfile.flush()
+                        elif link_state.get("buf"):
                             self.wfile.write(
                                 rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8")
                             )
-                        self.wfile.flush()
+                            self.wfile.flush()
                         pending = (body["messages"], raw, True)
         if pending:
             maybe_run_python(*pending)
