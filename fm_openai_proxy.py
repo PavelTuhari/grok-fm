@@ -1901,6 +1901,117 @@ def rewrite_cycle_completion(messages, raw):
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+# Same instructions `fm chat` sends. A passport answer that is only the identity
+# sentence is retried once with this text, which is what answers an ordinary question.
+FM_CHAT_INSTRUCTIONS = (
+    "Format responses using Markdown: use headings (#, ##, ###), bold (**text**), "
+    "inline code (`text`), fenced code blocks, and bullet lists (- item). "
+    "Do NOT wrap the entire response in a code fence."
+)
+WHO_ASK = re.compile(
+    r"кто\s+ты|кто\s+вы|какую\s+модель|какая\s+ты\s+модель|who\s+are\s+you|what\s+model",
+    re.IGNORECASE,
+)
+
+
+def asks_who(messages):
+    return bool(WHO_ASK.search(last_user_text(messages) or ""))
+
+
+def reply_is_identity(text):
+    """True when the whole reply is the who-are-you sentence and nothing else."""
+    plain = (text or "").replace("*", "").strip().strip("`").strip()
+    plain = plain.rstrip(".").strip()
+    return bool(plain) and plain == IDENTITY.rstrip(".").strip()
+
+
+def identity_so_far(text):
+    """True while streamed text can still turn out to be only the identity sentence."""
+    body = (text or "").lstrip().replace("*", "")
+    if not body:
+        return True
+    if IDENTITY.startswith(body):
+        return True
+    return body.startswith(IDENTITY) and not body[len(IDENTITY):].strip()
+
+
+def using_fm_chat(body):
+    messages = body.get("messages") or []
+    return bool(messages) and messages[0].get("content") == FM_CHAT_INSTRUCTIONS
+
+
+def chat_messages(messages):
+    """fm chat instructions. Drop the passport and a previous identity-only dodge."""
+    kept = [{"role": "system", "content": FM_CHAT_INSTRUCTIONS}]
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = message.get("content") or ""
+        if role == "assistant" and reply_is_identity(content):
+            continue
+        kept.append({"role": role, "content": content})
+    if len(kept) == 1:
+        kept.append({"role": "user", "content": "Hello"})
+    return kept
+
+
+def body_as_fm_chat(body):
+    alt = dict(body)
+    alt["messages"] = chat_messages(body.get("messages"))
+    alt["stream"] = False
+    return alt
+
+
+def is_guardrail(raw):
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = str(raw or "")
+    return "guardrail" in text.lower()
+
+
+def upstream_retry(status, err, body):
+    """Guardrail is not a short-context miss. Do not retry it at 32 tokens."""
+    if status != 500:
+        return None
+    if is_guardrail(err):
+        if using_fm_chat(body) or asks_who(body.get("messages")) or cycle_request(body.get("messages")):
+            return None
+        return "fm-chat"
+    if body.get("max_tokens", 0) > 32:
+        return "short"
+    return None
+
+
+def recover_identity_duck(path, body, reply):
+    """Ask once more, as fm chat does, when the passport reply is only the identity sentence."""
+    if not reply_is_identity(reply):
+        return None
+    if using_fm_chat(body) or asks_who(body.get("messages")) or cycle_request(body.get("messages")):
+        return None
+    print("identity dodge, retry fm chat instructions", flush=True)
+    alt = body_as_fm_chat(body)
+    try:
+        connection, response = forward("POST", path, alt)
+    except OSError as exc:
+        print("identity dodge retry failed: {0}".format(exc), flush=True)
+        return None
+    if response.status >= 400:
+        response.read()
+        connection.close()
+        print("identity dodge retry status {0}".format(response.status), flush=True)
+        return None
+    data = response.read()
+    connection.close()
+    new_reply = assistant_reply(data, False)
+    if reply_is_identity(new_reply) or not (new_reply or "").strip():
+        return None
+    return data, alt
+
+
 def start_cycle(messages, reply, ask, opener=None):
     """Start at most one terminal for this task, even if the chat is sent again."""
     user = last_user_text(messages)
@@ -2478,6 +2589,36 @@ def self_test():
     assert updates.count("[Запуск](file://") == 1
     user_chunk = json.loads(updates.splitlines()[1])
     assert "[Запуск]" not in user_chunk["params"]["update"]["content"]["text"]
+    assert reply_is_identity(IDENTITY)
+    assert reply_is_identity("  " + IDENTITY + "\n")
+    assert not reply_is_identity(IDENTITY + " Ещё текст.")
+    assert identity_so_far("")
+    assert identity_so_far("Я системная")
+    assert identity_so_far(IDENTITY)
+    assert not identity_so_far("# Тесты")
+    assert not identity_so_far(IDENTITY + " и ещё")
+    datecs = "какие тесты надо сделать для подключения фискального принтера datecs к компьютеру?"
+    follow = "напиши ответ на вопрос: " + datecs
+    assert not asks_who([{"role": "user", "content": datecs}])
+    assert not asks_who([{"role": "user", "content": follow}])
+    assert asks_who([{"role": "user", "content": "кто ты?"}])
+    ducked = [
+        {"role": "system", "content": "PASSPORT"},
+        {"role": "user", "content": datecs},
+        {"role": "assistant", "content": IDENTITY},
+        {"role": "user", "content": follow},
+    ]
+    kept = chat_messages(ducked)
+    assert kept[0]["content"] == FM_CHAT_INSTRUCTIONS
+    assert all(message["content"] != IDENTITY for message in kept)
+    assert [message["content"] for message in kept if message["role"] == "user"] == [datecs, follow]
+    guard = b'{"error":{"message":"The model\'s safety guardrails were triggered.","code":"500"}}'
+    passport_body = {"max_tokens": 1400, "messages": [{"role": "system", "content": "PASSPORT"}, {"role": "user", "content": datecs}]}
+    assert upstream_retry(500, guard, passport_body) == "fm-chat"
+    assert upstream_retry(500, b'{"error":{"message":"context length exceeded"}}', passport_body) == "short"
+    assert upstream_retry(500, guard, {"max_tokens": 1400, "messages": [{"role": "system", "content": FM_CHAT_INSTRUCTIONS}, {"role": "user", "content": datecs}]}) is None
+    assert upstream_retry(500, guard, {"max_tokens": 1400, "messages": [{"role": "user", "content": "кто ты"}]}) is None
+    assert upstream_retry(400, guard, passport_body) is None
     print("fm_openai_proxy self-test passed")
     return 0
 
@@ -2600,8 +2741,22 @@ class Handler(BaseHTTPRequestHandler):
             if response.status >= 400:
                 err = response.read()
                 connection.close()
-                # A context miss on a long Grok prompt: one shorter retry.
-                if response.status == 500 and body["max_tokens"] > 32:
+                plan = upstream_retry(response.status, err, body)
+                if plan == "fm-chat":
+                    print("guardrail, retry fm chat instructions", flush=True)
+                    body = body_as_fm_chat(body)
+                    try:
+                        connection, response = forward("POST", path, body)
+                    except OSError as exc:
+                        self._send_json(502, {"error": {"message": str(exc), "type": "server_error"}})
+                        return
+                    if response.status >= 400:
+                        err = response.read()
+                        connection.close()
+                        self._send_raw(response.status, err)
+                        return
+                elif plan == "short":
+                    # A context miss on a long Grok prompt: one shorter retry.
                     body["max_tokens"] = 32
                     try:
                         connection, response = forward("POST", path, body)
@@ -2622,6 +2777,10 @@ class Handler(BaseHTTPRequestHandler):
             if not body["stream"]:
                 data = response.read()
                 connection.close()
+                reply = assistant_reply(data, False)
+                recovered = recover_identity_duck(path, body, reply)
+                if recovered:
+                    data, body = recovered
                 shown = rewrite_completion_links(rewrite_cycle_completion(body["messages"], data))
                 self.send_header("Content-Length", str(len(shown)))
                 self.end_headers()
@@ -2631,7 +2790,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 chunks = []
                 cycle = cycle_request(body["messages"])
+                who = asks_who(body["messages"])
                 link_state = {"text": "", "buf": "", "done": set()}
+                hold = []
+                passthrough = cycle or who
                 raw = b""
                 try:
                     while True:
@@ -2639,31 +2801,59 @@ class Handler(BaseHTTPRequestHandler):
                         if not chunk:
                             break
                         chunks.append(chunk)
-                        if not cycle:
+                        if cycle:
+                            continue
+                        if passthrough:
                             self.wfile.write(rewrite_sse_chunk(link_state, chunk))
                             self.wfile.flush()
+                            continue
+                        hold.append(chunk)
+                        if identity_so_far(assistant_reply(b"".join(hold), True)):
+                            continue
+                        passthrough = True
+                        for held in hold:
+                            self.wfile.write(rewrite_sse_chunk(link_state, held))
+                        hold = []
+                        self.wfile.flush()
                     raw = b"".join(chunks)
-                    if cycle:
-                        reply = assistant_reply(raw, True)
-                        shown = present_cycle_reply(last_user_text(body["messages"]), reply)
-                        if shown != reply:
-                            print("cycle reply replaced {0!r}".format((reply or "")[:40]), flush=True)
-                            self.wfile.write(cycle_sse(shown))
-                        else:
-                            link_state = {"text": "", "buf": "", "done": set()}
-                            for chunk in chunks:
-                                self.wfile.write(rewrite_sse_chunk(link_state, chunk))
-                            if link_state.get("buf"):
-                                self.wfile.write(
-                                    rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8")
-                                )
-                        self.wfile.flush()
-                    elif link_state.get("buf"):
-                        self.wfile.write(rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8"))
-                        self.wfile.flush()
                 finally:
                     connection.close()
-                pending = (body["messages"], raw, True)
+                if cycle:
+                    reply = assistant_reply(raw, True)
+                    shown = present_cycle_reply(last_user_text(body["messages"]), reply)
+                    if shown != reply:
+                        print("cycle reply replaced {0!r}".format((reply or "")[:40]), flush=True)
+                        self.wfile.write(cycle_sse(shown))
+                    else:
+                        link_state = {"text": "", "buf": "", "done": set()}
+                        for chunk in chunks:
+                            self.wfile.write(rewrite_sse_chunk(link_state, chunk))
+                        if link_state.get("buf"):
+                            self.wfile.write(
+                                rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8")
+                            )
+                    self.wfile.flush()
+                    pending = (body["messages"], raw, True)
+                else:
+                    reply = assistant_reply(raw, True)
+                    recovered = None
+                    if not passthrough and reply_is_identity(reply):
+                        recovered = recover_identity_duck(path, body, reply)
+                    if recovered:
+                        data, body = recovered
+                        self.wfile.write(cycle_sse(assistant_reply(data, False)))
+                        self.wfile.flush()
+                        pending = (body["messages"], data, False)
+                    else:
+                        if not passthrough:
+                            for held in hold:
+                                self.wfile.write(rewrite_sse_chunk(link_state, held))
+                        if link_state.get("buf"):
+                            self.wfile.write(
+                                rewrite_sse_event(link_state, link_state["buf"]).encode("utf-8")
+                            )
+                        self.wfile.flush()
+                        pending = (body["messages"], raw, True)
         if pending:
             maybe_run_python(*pending)
 
